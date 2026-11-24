@@ -8,6 +8,7 @@
 !comfy_control_panel.py
 !comfy_batch_engine.py
 !comfy_panel_utils.py
+!comfy_template_browser.py
 !comfy_model_downloader.sh
 !comfy_template_startup.py
 !templates_models.db

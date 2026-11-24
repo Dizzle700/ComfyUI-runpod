@@ -448,6 +448,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import comfy_batch_engine as batch_engine
 import comfy_panel_utils as panel_utils
+import comfy_template_browser as template_browser
 
 batch_runner = batch_engine.BatchRunner()
 _batch_loaded_workflow = {}
@@ -2903,6 +2904,219 @@ def workspace_save_editor(path, selected_name, content):
         return f"❌ Ошибка: {exc}"
 
 
+# --- Браузер шаблонов (официальные ComfyUI + SQLite templates_models.db) ---
+
+_template_catalog_lock = threading.Lock()
+_template_catalog_cache = None
+
+
+def _resolve_templates_db_path():
+    override = os.environ.get("COMFY_TEMPLATES_DB")
+    if override and os.path.isfile(override):
+        return override
+    for candidate in (
+        os.path.join(BASE_DIR, "templates_models.db"),
+        os.path.join(BASE_DIR, "faq", "templates_models.db"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _get_template_catalog(force_reload=False):
+    global _template_catalog_cache
+    with _template_catalog_lock:
+        if _template_catalog_cache is not None and not force_reload:
+            return _template_catalog_cache
+        official = template_browser.load_official_templates(lang="ru")
+        sqlite_items = template_browser.load_sqlite_templates(_resolve_templates_db_path())
+        combined = official + sqlite_items
+        _template_catalog_cache = {item["key"]: item for item in combined}
+        return _template_catalog_cache
+
+
+def refresh_templates_browser(search_query="", type_filter="Все типы", source_filter="Все источники", hide_cloud=True, sort_by="📅 Новые сверху (по дате)", force_reload=False):
+    catalog = _get_template_catalog(force_reload=force_reload)
+    all_entries = list(catalog.values())
+    filtered = template_browser.filter_and_sort_templates(
+        all_entries,
+        search_query=search_query,
+        type_filter=type_filter,
+        source_filter=source_filter,
+        hide_cloud_api=bool(hide_cloud),
+        sort_by=sort_by,
+    )
+    rows = [
+        [
+            item["key"],
+            item["title"],
+            item["type_label"],
+            item["date"] or "—",
+            str(item["model_count_hint"]),
+            item["source"],
+        ]
+        for item in filtered
+    ]
+    summary = f"Показано шаблонов: **{len(filtered)}** из **{len(all_entries)}**"
+    return rows, summary
+
+
+def select_template_row(table_data, evt: gr.SelectData):
+    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+    key = table_cell_value(table_data, row_index, 0)
+    if not key:
+        return "", "Выберите шаблон в таблице.", []
+    catalog = _get_template_catalog()
+    entry = catalog.get(key)
+    if not entry:
+        return "", f"Шаблон `{key}` не найден.", []
+
+    models = template_browser.resolve_template_models(entry)
+    annotated, present_count = template_browser.check_models_presence(models, COMFY_DIR)
+    model_rows = [
+        [
+            "🟢 Есть" if m["present"] else "⬜ Скачать",
+            m["directory"],
+            m["name"],
+            m["url"],
+        ]
+        for m in annotated
+    ]
+
+    tags_str = ", ".join(entry.get("tags") or []) or "—"
+    date_str = entry.get("date") or "—"
+    if not models:
+        readiness = "ℹ️ В этом шаблоне нет встроенных ссылок на локальные модели."
+    elif present_count == len(models):
+        readiness = f"🟢 Все модели уже на диске ({present_count}/{len(models)})."
+    else:
+        readiness = f"⏳ На диске: **{present_count}/{len(models)}** · Нужно скачать: **{len(models) - present_count}**"
+
+    detail_lines = [
+        f"### {entry['title']}",
+        f"**Тип:** {entry['type_label']} · **Дата:** `{date_str}` · **Источник:** {entry['source']}",
+        f"**Теги:** {tags_str}",
+        readiness,
+    ]
+    if entry.get("description"):
+        detail_lines.append(f"> {entry['description']}")
+    return key, "\n\n".join(detail_lines), model_rows
+
+
+def _run_template_models_download(missing_models, parallel_count):
+    import concurrent.futures
+
+    env = build_downloader_env()
+    total = len(missing_models)
+    workers = max(1, min(int(parallel_count), 4, total))
+    set_download_progress(
+        active=True, mode="batch", started=time.time(),
+        total=total, completed=0, failed=0,
+        last_line=f"Загрузка моделей шаблона ({total} шт., потоков: {workers})...",
+    )
+    add_download_log(f"\n=== Загрузка моделей шаблона: {total} файлов (потоков: {workers}) ===")
+
+    def _dl_one(idx, model):
+        if download_cancelled:
+            return False
+        cmd = [
+            "bash", DOWNLOADER_SCRIPT,
+            "--download", model["url"],
+            "--folder", model["directory"],
+            "--filename", model["name"],
+            "--yes",
+        ]
+        add_download_log(f"[{idx}/{total}] models/{model['directory']}/{model['name']}")
+        rc = stream_download_process(cmd, env, log_prefix=f"[{idx}/{total}] ")
+        with _dl_progress_lock:
+            if rc == 0:
+                _dl_progress["completed"] += 1
+            else:
+                _dl_progress["failed"] += 1
+        return rc == 0
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_dl_one, idx, m) for idx, m in enumerate(missing_models, start=1)]
+            for f in futures:
+                f.result()
+        add_download_log("=== Загрузка моделей шаблона завершена ===")
+    finally:
+        reset_download_progress()
+        download_job_lock.release()
+
+
+def download_selected_template_models(selected_key, parallel_count):
+    if not selected_key:
+        return "⚠️ Сначала выберите шаблон в таблице."
+    catalog = _get_template_catalog()
+    entry = catalog.get(selected_key)
+    if not entry:
+        return f"⚠️ Шаблон `{selected_key}` не найден."
+    models = template_browser.resolve_template_models(entry)
+    if not models:
+        return "ℹ️ У этого шаблона нет моделей со ссылками для скачивания."
+    annotated, _ = template_browser.check_models_presence(models, COMFY_DIR)
+    missing = [m for m in annotated if not m["present"]]
+    if not missing:
+        return "🟢 Все модели этого шаблона уже скачаны на диск!"
+    if not os.path.exists(DOWNLOADER_SCRIPT):
+        return f"❌ Не найден загрузчик `{DOWNLOADER_SCRIPT}`."
+    if not download_job_lock.acquire(blocking=False):
+        return "⏳ Уже выполняется другая загрузка. Дождитесь завершения или нажмите «Отменить»."
+
+    global download_cancelled
+    download_cancelled = False
+    threading.Thread(
+        target=_run_template_models_download,
+        args=(missing, parallel_count),
+        daemon=True,
+    ).start()
+    return f"🚀 Запущена загрузка **{len(missing)}** недостающих моделей для «{entry['title']}» (потоков: {int(parallel_count)})."
+
+
+def save_selected_template_workflow(selected_key):
+    if not selected_key:
+        return "⚠️ Сначала выберите шаблон в таблице."
+    catalog = _get_template_catalog()
+    entry = catalog.get(selected_key)
+    if not entry:
+        return f"⚠️ Шаблон `{selected_key}` не найден."
+
+    workflows_dir = os.path.join(COMFY_DIR, "user", "default", "workflows")
+    os.makedirs(workflows_dir, exist_ok=True)
+
+    if entry.get("workflow_path") and os.path.isfile(entry["workflow_path"]):
+        target_name = os.path.basename(entry["workflow_path"])
+        dest = os.path.join(workflows_dir, target_name)
+        try:
+            shutil.copy2(entry["workflow_path"], dest)
+            return f"✅ Workflow сохранён в ComfyUI: `user/default/workflows/{target_name}` (обновите список в ComfyUI)."
+        except OSError as exc:
+            return f"❌ Ошибка копирования: {exc}"
+
+    if entry.get("db_id") is not None:
+        helper = os.path.join(BASE_DIR, "comfy_template_startup.py")
+        try:
+            completed = subprocess.run(
+                [sys.executable, helper, "prepare", "--templates", str(entry["db_id"])],
+                capture_output=True, text=True, check=False, env=os.environ.copy(),
+            )
+            if completed.returncode != 0:
+                return f"❌ Ошибка экспорта API JSON: {completed.stderr or completed.stdout}"
+            wf_src = os.path.join(TEMPLATE_EXPORT_DIR, f"{entry['db_id']}.workflow.json")
+            if os.path.isfile(wf_src):
+                safe_name = batch_engine.sanitize_folder_name(entry["title"]) + ".json"
+                shutil.copy2(wf_src, os.path.join(workflows_dir, safe_name))
+            return (
+                f"✅ API JSON экспортирован в `template_apis/{entry['db_id']}.api.json` "
+                f"(нажмите 🔄 во вкладке **📦 Пакетная генерация**) и workflow сохранён в ComfyUI."
+            )
+        except OSError as exc:
+            return f"❌ Ошибка: {exc}"
+    return "⚠️ Файл workflow для этого шаблона недоступен."
+
+
 CHUNK_UPLOADER_JS = f"""
 () => {{
   const init = () => {{
@@ -3168,6 +3382,78 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                 interactive=False,
                 lines=10
             )
+
+        # Вкладка: Браузер шаблонов ComfyUI + скачивание моделей в 1 клик
+        with gr.TabItem("📚 Шаблоны"):
+            gr.Markdown(
+                "### Каталог шаблонов (официальные ComfyUI + база API SQLite)\n"
+                "Ищите шаблоны по названию/модели, фильтруйте по типу (изображение, видео, аудио, 3D), "
+                "сортируйте по дате выхода и скачивайте недостающие модели в один клик."
+            )
+            init_tpl_rows, init_tpl_summary = refresh_templates_browser()
+            with gr.Row():
+                tpl_search = gr.Textbox(
+                    label="Поиск (название, модель, тег)",
+                    placeholder="например: Qwen, Flux, LTX, Wan, Upscale...",
+                    scale=3,
+                )
+                tpl_type_filter = gr.Dropdown(
+                    label="Тип",
+                    choices=template_browser.TYPE_FILTER_CHOICES,
+                    value="Все типы",
+                    scale=2,
+                )
+                tpl_source_filter = gr.Dropdown(
+                    label="Источник",
+                    choices=template_browser.SOURCE_FILTER_CHOICES,
+                    value="Все источники",
+                    scale=2,
+                )
+                tpl_sort = gr.Dropdown(
+                    label="Сортировка",
+                    choices=template_browser.SORT_CHOICES,
+                    value="📅 Новые сверху (по дате)",
+                    scale=2,
+                )
+                btn_tpl_refresh = gr.Button("🔄", variant="secondary", scale=1)
+
+            with gr.Row():
+                tpl_hide_cloud = gr.Checkbox(
+                    label="Скрыть платные облачные API-шаблоны без локальных моделей",
+                    value=True,
+                )
+                tpl_summary_md = gr.Markdown(init_tpl_summary)
+
+            tpl_table = gr.Dataframe(
+                headers=["Ключ", "Название", "Тип", "Дата", "Моделей", "Источник"],
+                datatype=["str", "str", "str", "str", "str", "str"],
+                value=init_tpl_rows,
+                label="Нажмите на строку, чтобы увидеть список моделей и скачать их",
+                interactive=False,
+                type="array",
+            )
+
+            tpl_selected_key = gr.Textbox(label="Выбранный шаблон", interactive=False, visible=False)
+            tpl_detail_md = gr.Markdown("Выберите шаблон в таблице выше.")
+            tpl_models_table = gr.Dataframe(
+                headers=["Статус", "Папка (models/…)", "Файл модели", "URL"],
+                datatype=["str", "str", "str", "str"],
+                value=[],
+                label="Модели выбранного шаблона",
+                interactive=False,
+                type="array",
+            )
+            with gr.Row():
+                tpl_parallel_slider = gr.Slider(
+                    minimum=1, maximum=4, value=2, step=1,
+                    label="Потоков загрузки",
+                    scale=2,
+                )
+                btn_tpl_download = gr.Button("⬇️ Скачать недостающие модели", variant="primary", scale=2)
+                btn_tpl_cancel = gr.Button("⏹️ Отменить", variant="stop", scale=1)
+                btn_tpl_save_wf = gr.Button("📄 Сохранить workflow в ComfyUI", variant="secondary", scale=2)
+            tpl_action_status = gr.Markdown("")
+            tpl_dl_progress_html = gr.HTML(value=get_download_progress_html())
 
         # Вкладка 4: Единый менеджер моделей и очистка кэша
         with gr.TabItem("🧠 Модели и кэш"):
@@ -3485,11 +3771,13 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
 
     def periodic_log_update(num_lines):
         b_prog, b_rows, b_logs, b_img, b_prompt = refresh_batch_ui()
+        dl_prog = get_download_progress_html()
         return (
             read_logs(num_lines),
             get_download_logs(),
             get_node_logs(),
-            get_download_progress_html(),
+            dl_prog,
+            dl_prog,
             b_prog,
             b_rows,
             b_logs,
@@ -3505,12 +3793,42 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
             dl_log_output,
             node_log_output,
             download_progress_indicator,
+            tpl_dl_progress_html,
             batch_progress_html,
             batch_queue_table,
             batch_log_box,
             batch_preview_image,
             batch_last_prompt_md,
         ],
+    )
+
+    # Браузер шаблонов
+    _tpl_filter_inputs = [tpl_search, tpl_type_filter, tpl_source_filter, tpl_hide_cloud, tpl_sort]
+    tpl_search.submit(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
+    tpl_type_filter.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
+    tpl_source_filter.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
+    tpl_hide_cloud.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
+    tpl_sort.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
+    btn_tpl_refresh.click(
+        lambda q, t, s, h, o: refresh_templates_browser(q, t, s, h, o, force_reload=True),
+        inputs=_tpl_filter_inputs,
+        outputs=[tpl_table, tpl_summary_md],
+    )
+    tpl_table.select(
+        select_template_row,
+        inputs=[tpl_table],
+        outputs=[tpl_selected_key, tpl_detail_md, tpl_models_table],
+    )
+    btn_tpl_download.click(
+        download_selected_template_models,
+        inputs=[tpl_selected_key, tpl_parallel_slider],
+        outputs=[tpl_action_status],
+    )
+    btn_tpl_cancel.click(cancel_download, outputs=[tpl_action_status])
+    btn_tpl_save_wf.click(
+        save_selected_template_workflow,
+        inputs=[tpl_selected_key],
+        outputs=[tpl_action_status],
     )
 
     btn_batch_refresh_wf.click(

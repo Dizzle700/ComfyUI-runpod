@@ -23,7 +23,8 @@ ARG SOURCE_REVISION=local
 LABEL org.opencontainers.image.source="https://github.com/Dizzle700/ComfyUI-runpod" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"
 COPY runpod_startup.sh comfy_control_panel.py comfy_batch_engine.py \
-     comfy_panel_utils.py comfy_model_downloader.sh comfy_template_startup.py KRea.txt ./
+     comfy_panel_utils.py comfy_template_browser.py comfy_model_downloader.sh \
+     comfy_template_startup.py KRea.txt ./
 COPY templates_models.db* faq/templates_models.db* ./
 COPY docker/ /opt/runpod-scripts/docker/
 RUN python3 -m compileall -q /opt/runpod-scripts || true
