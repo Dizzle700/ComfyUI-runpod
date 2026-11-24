@@ -2,8 +2,8 @@
 ARG BASE_IMAGE=runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404@sha256:0a360022e8de4375af99430f84e8b38951acc397252163a37ceac7204d01be35
 FROM ${BASE_IMAGE}
 
-ARG COMFY_COMMIT=651ca296a73cd21c12a57eb8741d52e40dc6528f
-ARG MANAGER_COMMIT=6db282e2488cfb0833fbf38d74baffcd716ce8f6
+ARG COMFY_COMMIT=a20552b5efd844ddf4da9dce4f55e313333a9ef9
+ARG MANAGER_COMMIT=1d7e39c128d247d48dd54a83ec276b48f3c9b1e0
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     COMFY_DIR=/opt/ComfyUI \
@@ -23,7 +23,7 @@ ARG SOURCE_REVISION=local
 LABEL org.opencontainers.image.source="https://github.com/Dizzle700/ComfyUI-runpod" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"
 COPY runpod_startup.sh comfy_control_panel.py comfy_batch_engine.py \
-     comfy_model_downloader.sh comfy_template_startup.py KRea.txt ./
+     comfy_panel_utils.py comfy_model_downloader.sh comfy_template_startup.py KRea.txt ./
 COPY templates_models.db* faq/templates_models.db* ./
 COPY docker/ /opt/runpod-scripts/docker/
 RUN python3 -m compileall -q /opt/runpod-scripts || true

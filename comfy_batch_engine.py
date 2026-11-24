@@ -109,6 +109,65 @@ def format_filename(pattern, original_filename, prompt_text, prompt_id, index, w
     return new_name + ext
 
 
+def _analyze_switch_branches(workflow_data):
+    """Identify active/inactive string fields and unreachable nodes behind ComfySwitchNode."""
+    active_switch_fields = set()
+    inactive_switch_fields = set()
+    inactive_roots = set()
+    active_targets = set()
+
+    for node_id, node_spec in workflow_data.items():
+        if not isinstance(node_spec, dict):
+            continue
+        inputs = node_spec.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        nid = str(node_id)
+        is_switch = (
+            node_spec.get("class_type") == "ComfySwitchNode"
+            or (
+                isinstance(inputs.get("switch"), bool)
+                and "on_true" in inputs
+                and "on_false" in inputs
+            )
+        )
+        inactive_key = None
+        if is_switch and isinstance(inputs.get("switch"), bool):
+            active_key = "on_true" if inputs["switch"] else "on_false"
+            inactive_key = "on_false" if inputs["switch"] else "on_true"
+            active_switch_fields.add((nid, active_key))
+            inactive_switch_fields.add((nid, inactive_key))
+            inactive_val = inputs.get(inactive_key)
+            if isinstance(inactive_val, list) and inactive_val and isinstance(inactive_val[0], (str, int)):
+                inactive_roots.add(str(inactive_val[0]))
+
+        for key, value in inputs.items():
+            if key == inactive_key:
+                continue
+            if isinstance(value, list) and value and isinstance(value[0], (str, int)):
+                active_targets.add(str(value[0]))
+
+    # Any node referenced only by an inactive switch branch (and its exclusive upstream)
+    # will not execute when the workflow runs.
+    inactive_nodes = set()
+    stack = [nid for nid in inactive_roots if nid not in active_targets]
+    while stack:
+        current = stack.pop()
+        if current in inactive_nodes:
+            continue
+        inactive_nodes.add(current)
+        spec = workflow_data.get(current)
+        if not isinstance(spec, dict):
+            continue
+        for value in (spec.get("inputs") or {}).values():
+            if isinstance(value, list) and value and isinstance(value[0], (str, int)):
+                upstream = str(value[0])
+                if upstream not in active_targets and upstream not in inactive_nodes:
+                    stack.append(upstream)
+
+    return active_switch_fields, inactive_switch_fields, inactive_nodes
+
+
 def detect_prompt_nodes(workflow_data):
     """Score and rank string input fields in an API workflow to locate the prompt node.
 
@@ -119,6 +178,8 @@ def detect_prompt_nodes(workflow_data):
     if not isinstance(workflow_data, dict):
         return []
 
+    active_switch_fields, inactive_switch_fields, inactive_nodes = _analyze_switch_branches(workflow_data)
+
     candidates = []
     for node_id, node_spec in workflow_data.items():
         if not isinstance(node_spec, dict):
@@ -127,6 +188,7 @@ def detect_prompt_nodes(workflow_data):
         if not isinstance(inputs, dict):
             continue
         class_type = str(node_spec.get("class_type", "UnknownNode"))
+        nid_str = str(node_id)
 
         for input_key, input_val in inputs.items():
             if not isinstance(input_val, str):
@@ -142,6 +204,13 @@ def detect_prompt_nodes(workflow_data):
                 score += 50
             elif input_key in ("negative", "text_w"):
                 score -= 30
+
+            if (nid_str, input_key) in active_switch_fields:
+                score += 120
+            elif (nid_str, input_key) in inactive_switch_fields:
+                score -= 400
+            if nid_str in inactive_nodes:
+                score -= 400
 
             val_len = len(input_val)
             score += min(val_len, 150)

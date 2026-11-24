@@ -4,12 +4,23 @@ comfy_commit=${1:?ComfyUI SHA is required}
 manager_commit=${2:?Manager SHA is required}
 [[ "$comfy_commit" =~ ^[0-9a-f]{40}$ && "$manager_commit" =~ ^[0-9a-f]{40}$ ]]
 
+# HTTP/1.1 + abort on stalled transfer + retries: HTTP/2 streams to GitHub can
+# hang for many minutes on some networks and break the whole image build.
+git_net() {
+    git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 "$@"
+}
+
 checkout() {
-    local repo=$1 destination=$2 commit=$3
+    local repo=$1 destination=$2 commit=$3 attempt
     mkdir -p "$destination"
     git -C "$destination" init
     git -C "$destination" remote add origin "$repo"
-    git -C "$destination" fetch --depth 1 origin "$commit"
+    for attempt in 1 2 3 4 5; do
+        git_net -C "$destination" fetch --depth 1 origin "$commit" && break
+        [[ $attempt -lt 5 ]] || { echo "git fetch failed after $attempt attempts" >&2; return 1; }
+        echo "git fetch attempt $attempt failed; retrying..." >&2
+        sleep $((attempt * 3))
+    done
     git -C "$destination" checkout --detach FETCH_HEAD
     [[ "$(git -C "$destination" rev-parse HEAD)" == "$commit" ]]
 }

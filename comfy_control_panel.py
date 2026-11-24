@@ -447,6 +447,7 @@ from fastapi import FastAPI, HTTPException, Request
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import comfy_batch_engine as batch_engine
+import comfy_panel_utils as panel_utils
 
 batch_runner = batch_engine.BatchRunner()
 _batch_loaded_workflow = {}
@@ -2467,6 +2468,441 @@ async def chunk_upload_finish(upload_id: str, request: Request):
     return {"ok": True, "path": target_path}
 
 
+def get_top_status_banner_html():
+    """Compact always-visible status bar: ComfyUI state, disk space, batch/download progress."""
+    status_text, pid_text = get_comfy_status()
+    is_up = "Запущен" in status_text
+    comfy_color = "#22c55e" if is_up else "#ef4444"
+    comfy_label = f"ComfyUI: {'Работает' if is_up else 'Остановлен'}"
+    if is_up and pid_text:
+        comfy_label += f" ({pid_text})"
+
+    disk_path = "/workspace" if os.path.exists("/workspace") else "/"
+    try:
+        disk = shutil.disk_usage(disk_path)
+        free_gb = disk.free / (1024 ** 3)
+        total_gb = disk.total / (1024 ** 3)
+        used_pct = (disk.used / disk.total * 100.0) if disk.total else 0.0
+        disk_color = "#ef4444" if free_gb < 10 else ("#f59e0b" if free_gb < 25 else "#38bdf8")
+        disk_label = f"💾 {disk_path}: {free_gb:.1f} / {total_gb:.0f} ГБ свободно ({used_pct:.0f}%)"
+    except OSError:
+        disk_color = "#94a3b8"
+        disk_label = "💾 Диск: н/д"
+
+    snap = batch_runner.snapshot()
+    if snap["running"]:
+        batch_badge = (
+            f'<span style="padding:4px 10px;border-radius:999px;background:rgba(249,115,22,0.18);'
+            f'border:1px solid #f97316;font-size:0.86em">📦 Батч: {snap["completed"]}/{snap["total"]}</span>'
+        )
+    else:
+        batch_badge = ""
+
+    with _dl_progress_lock:
+        dl_active = _dl_progress["active"]
+    dl_badge = (
+        '<span style="padding:4px 10px;border-radius:999px;background:rgba(34,197,94,0.18);'
+        'border:1px solid #22c55e;font-size:0.86em">⬇️ Идёт загрузка моделей</span>'
+        if dl_active else ""
+    )
+
+    return (
+        '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;'
+        'padding:10px 14px;border-radius:10px;margin-bottom:8px;'
+        'background:var(--background-fill-secondary);border:1px solid var(--border-color-primary)">'
+        f'<span style="display:inline-flex;align-items:center;gap:6px;font-weight:600">'
+        f'<span style="width:10px;height:10px;border-radius:50%;background:{comfy_color}"></span>'
+        f'{_escape_html(comfy_label)}</span>'
+        f'<span style="color:{disk_color};font-weight:500">{_escape_html(disk_label)}</span>'
+        f'{batch_badge}{dl_badge}</div>'
+    )
+
+
+# --- Улучшенный Output (фильтры, PNG-метаданные, 1-клик скачивание, удаление) ---
+
+OUTPUT_LIMIT_CHOICES = ["Последние 50", "Последние 20", "Последние 100", "Все файлы"]
+
+
+def _parse_output_limit(limit_label):
+    mapping = {"Последние 20": 20, "Последние 50": 50, "Последние 100": 100, "Все файлы": 0}
+    return mapping.get(limit_label, 50)
+
+
+def _collect_output_entries():
+    images, videos = [], []
+    if not os.path.isdir(OUTPUT_DIR):
+        return images, videos
+    for root, _, files in os.walk(OUTPUT_DIR):
+        for file_name in files:
+            full_path = os.path.join(root, file_name)
+            if os.path.islink(full_path) or not os.path.isfile(full_path):
+                continue
+            ext = os.path.splitext(file_name)[1].lower()
+            try:
+                stat = os.stat(full_path)
+            except OSError:
+                continue
+            rel = os.path.relpath(full_path, OUTPUT_DIR)
+            entry = (full_path, rel, stat.st_size, stat.st_mtime)
+            if ext in OUTPUT_IMAGE_EXTENSIONS:
+                images.append(entry)
+            elif ext in OUTPUT_VIDEO_EXTENSIONS:
+                videos.append(entry)
+    images.sort(key=lambda item: (-item[3], item[1].lower()))
+    videos.sort(key=lambda item: (-item[3], item[1].lower()))
+    return images, videos
+
+
+def build_filtered_output_gallery(search_query="", limit_label="Последние 50"):
+    images, videos = _collect_output_entries()
+    limit = _parse_output_limit(limit_label)
+    f_images = panel_utils.filter_output_entries(images, search_query=search_query, limit=limit)
+    f_videos = panel_utils.filter_output_entries(videos, search_query=search_query, limit=limit)
+
+    gallery_items = [(p, f"{rel}  ({format_file_size(sz)})") for p, rel, sz, _ in f_images]
+    video_rows = [
+        [rel, format_file_size(sz), time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt))]
+        for _, rel, sz, mt in f_videos
+    ]
+    total_size = sum(item[2] for item in f_images) + sum(item[2] for item in f_videos)
+    status = (
+        f"Показано изображений: **{len(f_images)}/{len(images)}** · "
+        f"Видео: **{len(f_videos)}/{len(videos)}** · "
+        f"Размер выборки: **{format_file_size(total_size)}**"
+    )
+    return gallery_items, video_rows, status
+
+
+def gallery_select_output_v2(evt: gr.SelectData):
+    caption = evt.value.get("caption", "") if isinstance(evt.value, dict) else ""
+    if not caption:
+        return "", gr.Image(value=None, visible=False), "Файл не определён.", gr.update(value=None, interactive=False)
+    relative_path = caption.split("  (")[0].strip()
+    try:
+        target_path, _ = resolve_output_path(relative_path)
+        if not os.path.isfile(target_path):
+            return "", gr.Image(value=None, visible=False), "Файл не найден.", gr.update(value=None, interactive=False)
+        meta_md = panel_utils.format_output_metadata_md(target_path, relative_path)
+        return (
+            relative_path,
+            gr.Image(value=target_path, visible=True),
+            meta_md,
+            gr.update(value=target_path, interactive=True),
+        )
+    except Exception as exc:
+        return "", gr.Image(value=None, visible=False), f"Ошибка: {exc}", gr.update(value=None, interactive=False)
+
+
+def video_table_select_output_v2(table_data, evt: gr.SelectData):
+    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+    relative_path = table_cell_value(table_data, row_index)
+    if not relative_path:
+        return "", gr.Video(value=None, visible=False), "Файл не определён.", gr.update(value=None, interactive=False)
+    try:
+        target_path, _ = resolve_output_path(relative_path)
+        if not os.path.isfile(target_path):
+            return relative_path, gr.Video(value=None, visible=False), "Видео не найдено.", gr.update(value=None, interactive=False)
+        meta_md = panel_utils.format_output_metadata_md(target_path, relative_path)
+        return (
+            relative_path,
+            gr.Video(value=target_path, visible=True),
+            meta_md,
+            gr.update(value=target_path, interactive=True),
+        )
+    except Exception as exc:
+        return "", gr.Video(value=None, visible=False), f"Ошибка: {exc}", gr.update(value=None, interactive=False)
+
+
+def delete_selected_output_file(relative_path, search_query, limit_label):
+    if not relative_path:
+        gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
+        return gal, vids, st, "", gr.Image(value=None, visible=False), "⚠️ Сначала выберите файл в галерее или таблице.", gr.update(value=None, interactive=False)
+    try:
+        target_path, normalized = resolve_output_path(relative_path)
+        if os.path.isfile(target_path):
+            os.remove(target_path)
+            msg = f"🗑️ Удалён файл: `{normalized}`"
+        else:
+            msg = f"⚠️ Файл уже отсутствует: `{normalized}`"
+    except Exception as exc:
+        msg = f"❌ Ошибка удаления: {exc}"
+    gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
+    return gal, vids, st, "", gr.Image(value=None, visible=False), msg, gr.update(value=None, interactive=False)
+
+
+def clear_output_files(confirmed, search_query, limit_label):
+    if not confirmed:
+        gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
+        return gal, vids, st, "⚠️ Сначала отметьте чекбокс подтверждения очистки.", False
+    images, videos = _collect_output_entries()
+    limit = _parse_output_limit(limit_label)
+    targets = (
+        panel_utils.filter_output_entries(images, search_query=search_query, limit=limit)
+        + panel_utils.filter_output_entries(videos, search_query=search_query, limit=limit)
+    )
+    removed = 0
+    freed = 0
+    for full_path, _, size_bytes, _ in targets:
+        try:
+            if os.path.isfile(full_path):
+                os.remove(full_path)
+                removed += 1
+                freed += size_bytes
+        except OSError:
+            pass
+    gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
+    return gal, vids, st, f"🧹 Удалено файлов: **{removed}** (освобождено **{format_file_size(freed)}**).", False
+
+
+def download_filtered_output_zip(search_query, limit_label):
+    images, videos = _collect_output_entries()
+    limit = _parse_output_limit(limit_label)
+    entries = (
+        panel_utils.filter_output_entries(images, search_query=search_query, limit=limit)
+        + panel_utils.filter_output_entries(videos, search_query=search_query, limit=limit)
+    )
+    if not entries:
+        return None, "⚠️ Нет файлов, подходящих под текущий фильтр."
+
+    def worker(progress):
+        zip_path = make_download_path("comfyui_output", suffix=".zip")
+        count, zip_size = panel_utils.create_filtered_zip(
+            entries, zip_path, STORED_ZIP_EXTENSIONS, progress_cb=progress
+        )
+        return zip_path, f"✅ ZIP готов: **{count}** файлов ({format_file_size(zip_size)}). Нажмите кнопку скачивания."
+
+    return start_archive_job("output", f"⏳ Собираем ZIP ({len(entries)} файлов) в фоне...", worker)
+
+
+# --- Объединённый менеджер моделей и кэша ---
+
+def _collect_model_records():
+    models_root = os.path.join(COMFY_DIR, "models")
+    registry = read_model_registry()
+    records = {}
+    if os.path.isdir(models_root):
+        for root, _, files in os.walk(models_root):
+            for file_name in files:
+                if os.path.splitext(file_name)[1].lower() not in MODEL_FILE_EXTENSIONS:
+                    continue
+                full_path = os.path.join(root, file_name)
+                if os.path.islink(full_path) or not os.path.isfile(full_path):
+                    continue
+                rel = os.path.relpath(full_path, models_root)
+                folder = rel.split(os.sep, 1)[0] if os.sep in rel else "."
+                try:
+                    stat = os.stat(full_path)
+                except OSError:
+                    continue
+                rec = registry.get(rel)
+                records[rel] = {
+                    "path": rel,
+                    "folder": folder,
+                    "status": "Загрузчик" if rec else "Найден на диске",
+                    "size_bytes": stat.st_size,
+                    "size_str": format_file_size(stat.st_size),
+                    "source": rec["source_url"] if rec else "—",
+                    "date": rec["downloaded_at"] if rec else time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime)),
+                    "sort_mtime": stat.st_mtime,
+                }
+    for rel, rec in registry.items():
+        if rel not in records:
+            folder = rel.split(os.sep, 1)[0] if os.sep in rel else "."
+            records[rel] = {
+                "path": rel,
+                "folder": folder,
+                "status": "Отсутствует",
+                "size_bytes": rec.get("size_bytes", 0),
+                "size_str": format_file_size(rec.get("size_bytes", 0)),
+                "source": rec.get("source_url", "—"),
+                "date": rec.get("downloaded_at", ""),
+                "sort_mtime": 0.0,
+            }
+    return list(records.values())
+
+
+def refresh_models_view(search_query="", source_filter="Все", folder_filter="Все папки", sort_by="Самые тяжёлые"):
+    all_records = _collect_model_records()
+    filtered = panel_utils.filter_and_sort_models(
+        all_records,
+        search_query=search_query,
+        source_filter=source_filter,
+        folder_filter=folder_filter,
+        sort_by=sort_by,
+    )
+    rows = [[r["path"], r["status"], r["size_str"], r["date"], r["source"]] for r in filtered]
+    choices = [(f"{r['path']}  ({r['size_str']} · {r['status']})", r["path"]) for r in filtered]
+    total_size = sum(r["size_bytes"] for r in filtered)
+    summary = (
+        f"Показано моделей: **{len(filtered)}/{len(all_records)}** · "
+        f"Суммарный размер выборки: **{format_file_size(total_size)}**"
+    )
+    return rows, gr.update(choices=choices, value=[]), summary, "Выбрано для удаления: **0** файлов (0 B)"
+
+
+def summarize_selected_models(selected_paths):
+    if not selected_paths:
+        return "Выбрано для удаления: **0** файлов (0 B)"
+    by_path = {r["path"]: r["size_bytes"] for r in _collect_model_records()}
+    total = sum(by_path.get(p, 0) for p in selected_paths)
+    return f"Выбрано для удаления: **{len(selected_paths)}** файлов — освободится **{format_file_size(total)}**"
+
+
+def select_all_visible_models(search_query, source_filter, folder_filter, sort_by):
+    filtered = panel_utils.filter_and_sort_models(
+        _collect_model_records(),
+        search_query=search_query,
+        source_filter=source_filter,
+        folder_filter=folder_filter,
+        sort_by=sort_by,
+    )
+    paths = [r["path"] for r in filtered]
+    return paths, summarize_selected_models(paths)
+
+
+def delete_selected_models_multi(selected_paths, delete_hf_cache, search_query, source_filter, folder_filter, sort_by):
+    if not selected_paths:
+        rows, cb_upd, summary, sel_md = refresh_models_view(search_query, source_filter, folder_filter, sort_by)
+        return "⚠️ Выберите хотя бы одну модель чекбоксом.", rows, cb_upd, summary, sel_md
+    if download_job_lock.locked():
+        rows, cb_upd, summary, sel_md = refresh_models_view(search_query, source_filter, folder_filter, sort_by)
+        return "⏳ Дождитесь завершения активной загрузки моделей.", rows, cb_upd, summary, sel_md
+
+    registry = read_model_registry()
+    removed = 0
+    freed = 0
+    caches = 0
+    errors = 0
+    for rel in selected_paths:
+        try:
+            rec = registry.get(rel)
+            target_path, normalized = resolve_model_inventory_path(rel)
+            if os.path.isfile(target_path) and not os.path.islink(target_path):
+                freed += os.path.getsize(target_path)
+                os.remove(target_path)
+                removed += 1
+            remove_registry_record(normalized)
+            if delete_hf_cache and rec and remove_huggingface_repo_cache(rec["source_url"]):
+                caches += 1
+        except Exception:
+            errors += 1
+
+    rows, cb_upd, summary, sel_md = refresh_models_view(search_query, source_filter, folder_filter, sort_by)
+    msg = (
+        f"✅ Удалено моделей: **{removed}** (освобождено **{format_file_size(freed)}**)"
+        + (f", HF cache: **{caches}**" if caches else "")
+        + (f", ошибок: **{errors}**" if errors else "")
+    )
+    return msg, rows, cb_upd, summary, sel_md
+
+
+def _get_cache_targets():
+    hf_home = os.environ.get("HF_HOME", os.path.join(FILE_MANAGER_ROOT, ".cache", "huggingface"))
+    return [
+        ("Hugging Face Hub cache", os.environ.get("HF_HUB_CACHE", os.path.join(hf_home, "hub"))),
+        ("HF Xet cache", os.environ.get("HF_XET_CACHE", os.path.join(hf_home, "xet"))),
+        ("PyTorch cache", os.environ.get("TORCH_HOME", os.path.join(FILE_MANAGER_ROOT, ".cache", "torch"))),
+        ("Временные ZIP-архивы панели", FILE_DOWNLOAD_DIR),
+    ]
+
+
+def get_cache_overview():
+    rows, _, summary = panel_utils.scan_cache_usage(_get_cache_targets())
+    return rows, summary
+
+
+def clear_selected_caches(selected_labels):
+    if not selected_labels:
+        rows, summary = get_cache_overview()
+        return rows, summary, "⚠️ Отметьте хотя бы один кэш для очистки."
+    target_map = dict(_get_cache_targets())
+    paths = [target_map[label] for label in selected_labels if label in target_map]
+    freed, removed, errors = panel_utils.clear_cache_directories(paths)
+    rows, summary = get_cache_overview()
+    msg = f"🧹 Очищено объектов: **{removed}**, освобождено **{format_file_size(freed)}**" + (
+        f" (ошибок: {errors})" if errors else ""
+    )
+    return rows, summary, msg
+
+
+# --- Улучшенный Workspace (быстрые пути, открытие по клику, поиск, переименование, редактор) ---
+
+def list_workspace_files_filtered(path, search_query=""):
+    current_path, rows, status = list_workspace_files(path)
+    query = (search_query or "").strip().lower()
+    if query:
+        rows = [row for row in rows if query in row[0].lower()]
+        status += f" · фильтр `{search_query.strip()}`: **{len(rows)}**"
+    return current_path, rows, status
+
+
+def workspace_nav_view(path, search_query=""):
+    current_path, rows, status = list_workspace_files_filtered(path, search_query)
+    return current_path, rows, status, "", "", gr.update(value=None, interactive=False), "", ""
+
+
+def workspace_parent_nav(path, search_query=""):
+    _, relative_path = resolve_workspace_path(path)
+    parent = os.path.dirname(relative_path) if relative_path else ""
+    return workspace_nav_view(parent, search_query)
+
+
+def workspace_click_row(path, search_query, table_data, evt: gr.SelectData):
+    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+    selected_name = table_cell_value(table_data, row_index, 0)
+    entry_type = table_cell_value(table_data, row_index, 1)
+    if not selected_name:
+        current_path, rows, status = list_workspace_files_filtered(path, search_query)
+        return current_path, rows, status, "", "", gr.update(value=None, interactive=False), "", ""
+    try:
+        _, relative_path = resolve_workspace_path(path)
+        target_rel = os.path.join(relative_path, selected_name) if relative_path else selected_name
+        abs_target, norm_rel = resolve_workspace_path(target_rel)
+        if entry_type == "Папка" or os.path.isdir(abs_target):
+            return workspace_nav_view(norm_rel, "")
+        current_path, rows, _ = list_workspace_files_filtered(relative_path, search_query)
+        dl_upd = gr.update(value=abs_target, interactive=True) if os.path.isfile(abs_target) else gr.update(value=None, interactive=False)
+        ok_edit, text_content, edit_msg = panel_utils.read_editable_text_file(abs_target)
+        return (
+            current_path,
+            rows,
+            f"Выбран файл: **{selected_name}**",
+            selected_name,
+            selected_name,
+            dl_upd,
+            text_content if ok_edit else "",
+            edit_msg,
+        )
+    except Exception as exc:
+        current_path, rows, _ = list_workspace_files_filtered(path, search_query)
+        return current_path, rows, f"Ошибка: {exc}", "", "", gr.update(value=None, interactive=False), "", ""
+
+
+def workspace_rename_selected(path, search_query, selected_name, new_name):
+    try:
+        abs_dir, rel_dir = resolve_workspace_path(path)
+        ok, msg = panel_utils.safe_rename_entry(abs_dir, selected_name, new_name)
+        _, rows, _ = list_workspace_files_filtered(rel_dir, search_query)
+        new_sel = new_name.strip() if ok else selected_name
+        return msg, rows, new_sel
+    except Exception as exc:
+        _, rows, _ = list_workspace_files_filtered(path, search_query)
+        return f"Ошибка: {exc}", rows, selected_name
+
+
+def workspace_save_editor(path, selected_name, content):
+    if not selected_name:
+        return "⚠️ Сначала выберите текстовый файл."
+    try:
+        _, rel_dir = resolve_workspace_path(path)
+        target_rel = os.path.join(rel_dir, selected_name) if rel_dir else selected_name
+        abs_target, _ = resolve_workspace_path(target_rel)
+        _, msg = panel_utils.write_editable_text_file(abs_target, content)
+        return msg
+    except Exception as exc:
+        return f"❌ Ошибка: {exc}"
+
+
 CHUNK_UPLOADER_JS = f"""
 () => {{
   const init = () => {{
@@ -2474,10 +2910,14 @@ CHUNK_UPLOADER_JS = f"""
     const picker = document.getElementById('chunk-upload-files');
     const destination = document.getElementById('chunk-upload-destination');
     const status = document.getElementById('chunk-upload-status');
+    const barFill = document.getElementById('chunk-upload-bar-fill');
     if (!button || !picker || !destination || !status || button.dataset.ready) return;
     button.dataset.ready = '1';
     const token = {CHUNK_UPLOAD_TOKEN!r};
     const chunkSize = 4 * 1024 * 1024;
+    const setBar = (pct) => {{
+      if (barFill) barFill.style.width = `${{Math.max(0, Math.min(100, pct))}}%`;
+    }};
     const request = async (url, options, retries = 5) => {{
       let lastError;
       for (let attempt = 0; attempt < retries; attempt++) {{
@@ -2499,6 +2939,7 @@ CHUNK_UPLOADER_JS = f"""
     button.addEventListener('click', async () => {{
       if (!picker.files.length) {{ status.textContent = 'Выберите файл.'; return; }}
       button.disabled = true;
+      setBar(0);
       try {{
         for (const file of picker.files) {{
           status.textContent = `Подготовка: ${{file.name}}`;
@@ -2517,16 +2958,18 @@ CHUNK_UPLOADER_JS = f"""
               body: chunk
             }});
             const percent = Math.round(Math.min(begin + chunk.size, file.size) / file.size * 100);
+            setBar(percent);
             status.textContent = `${{file.name}}: ${{percent}}% (${{index + 1}}/${{total}} частей)`;
           }}
           const finished = await request(`/chunk-upload/finish/${{started.upload_id}}`, {{
             method: 'POST', headers: {{'X-Upload-Token': token}}
           }});
-          status.textContent = `Готово: ${{finished.path}}`;
+          setBar(100);
+          status.textContent = `✅ Готово: ${{finished.path}}`;
         }}
         picker.value = '';
       }} catch (error) {{
-        status.textContent = `Ошибка загрузки: ${{error.message}}`;
+        status.textContent = `❌ Ошибка загрузки: ${{error.message}}`;
       }} finally {{
         button.disabled = false;
       }}
@@ -2540,13 +2983,9 @@ CHUNK_UPLOADER_JS = f"""
 
 # Создание интерфейса Gradio
 with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(primary_hue="orange", secondary_hue="slate")) as demo:
-    gr.Markdown(
-        """
-        # 🚀 ComfyUI RunPod Control Panel
-        Управление запуском ComfyUI, мониторинг ресурсов и удобный менеджер моделей.
-        """
-    )
-    
+    gr.Markdown("# 🚀 ComfyUI RunPod Control Panel")
+    top_status_banner = gr.HTML(value=get_top_status_banner_html())
+
     with gr.Tabs():
         # Вкладка 1: Управление и логи
         with gr.TabItem("📊 Управление и мониторинг"):
@@ -2570,14 +3009,6 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                     with gr.Row():
                         btn_install = gr.Button("🚀 Установить ComfyUI с нуля", variant="secondary")
                         btn_refresh = gr.Button("🔄 Обновить статус")
-
-                    btn_download_output = gr.Button("📦 1. Создать output ZIP в фоне", variant="secondary")
-                    output_download_file = gr.DownloadButton(
-                        label="⬇️ 2. Скачать готовый ZIP",
-                        value=None,
-                        variant="primary",
-                    )
-                    output_download_status = gr.Markdown("")
                     
                 with gr.Column(scale=2):
                     gr.Markdown("### 📈 Ресурсы системы")
@@ -2595,33 +3026,60 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                 lines=15
             )
 
-        # Вкладка 2: Output — Галерея изображений и видео
+        # Вкладка 2: Output — Галерея, метаданные PNG, 1-клик скачивание и умный ZIP
         with gr.TabItem("🎞️ Output"):
-            initial_gallery, initial_videos, initial_gallery_status = build_output_gallery()
+            initial_gallery, initial_videos, initial_gallery_status = build_filtered_output_gallery("", "Последние 50")
 
             with gr.Row():
-                btn_output_refresh = gr.Button("🔄 Обновить галерею", variant="secondary")
-                btn_output_download_selected = gr.Button("⬇️ Скачать выбранный файл", variant="primary")
-                btn_output_download_all = gr.Button("📦 Скачать всё ZIP", variant="primary")
+                output_search = gr.Textbox(
+                    label="Поиск по имени / префиксу",
+                    placeholder="например: qwen_image_2.1",
+                    scale=3,
+                )
+                output_limit = gr.Dropdown(
+                    label="Показывать / упаковать",
+                    choices=OUTPUT_LIMIT_CHOICES,
+                    value="Последние 50",
+                    scale=2,
+                )
+                btn_output_refresh = gr.Button("🔄 Обновить", variant="secondary", scale=1)
+
+            with gr.Row():
+                output_selected_download_file = gr.DownloadButton(
+                    label="⬇️ Скачать выбранный файл",
+                    value=None,
+                    variant="primary",
+                    interactive=False,
+                )
+                btn_output_delete_selected = gr.Button("🗑️ Удалить выбранный", variant="stop")
+                btn_output_build_zip = gr.Button("📦 Собрать ZIP (по фильтру)", variant="secondary")
+                output_all_download_file = gr.DownloadButton(
+                    label="⬇️ Скачать готовый ZIP",
+                    value=None,
+                    variant="primary",
+                )
 
             output_listing_status = gr.Markdown(initial_gallery_status)
+            output_all_download_status = gr.Markdown("")
 
-            gr.Markdown("### 🖼️ Изображения")
-            output_gallery = gr.Gallery(
-                value=initial_gallery,
-                label="Результаты генерации — новые первыми",
-                columns=4,
-                rows=3,
-                height="auto",
-                object_fit="cover",
-                show_label=False,
-                allow_preview=True,
-                preview=True,
-            )
-
-            selected_output_file = gr.Textbox(label="Выбранный файл", interactive=False)
-            output_preview_full = gr.Image(label="Полный размер", visible=False, interactive=False)
-            output_preview_status = gr.Markdown("Нажмите на изображение в галерее для выбора.")
+            with gr.Row():
+                with gr.Column(scale=3):
+                    output_gallery = gr.Gallery(
+                        value=initial_gallery,
+                        label="Результаты генерации — новые первыми",
+                        columns=4,
+                        rows=3,
+                        height="auto",
+                        object_fit="cover",
+                        show_label=False,
+                        allow_preview=True,
+                        preview=False,
+                    )
+                with gr.Column(scale=2):
+                    selected_output_file = gr.Textbox(label="Выбранный файл", interactive=False)
+                    output_preview_status = gr.Markdown("Нажмите на изображение или видео для просмотра метаданных и скачивания.")
+                    output_preview_full = gr.Image(label="Предпросмотр", visible=False, interactive=False)
+                    output_preview_video = gr.Video(label="Предпросмотр видео", visible=False, interactive=False)
 
             gr.Markdown("### 🎬 Видео")
             output_video_table = gr.Dataframe(
@@ -2632,21 +3090,14 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                 interactive=False,
                 type="array",
             )
-            output_preview_video = gr.Video(label="Предпросмотр видео", visible=False, interactive=False)
 
-            with gr.Row():
-                output_selected_download_file = gr.DownloadButton(
-                    label="⬇️ Скачать выбранный файл",
-                    value=None,
-                    variant="primary",
+            with gr.Accordion("🧹 Очистка output (удаление по фильтру или всего)", open=False):
+                output_clear_confirm = gr.Checkbox(
+                    label="Подтверждаю: удалить все файлы, попадающие под текущий фильтр и лимит",
+                    value=False,
                 )
-                output_all_download_file = gr.DownloadButton(
-                    label="⬇️ Скачать готовый ZIP",
-                    value=None,
-                    variant="primary",
-                )
-            output_selected_download_status = gr.Markdown("")
-            output_all_download_status = gr.Markdown("")
+                btn_output_clear = gr.Button("🗑️ Очистить выбранные фильтром файлы", variant="stop")
+                output_clear_status = gr.Markdown("")
 
         # Вкладка 3: Загрузчик моделей
         with gr.TabItem("📥 Загрузчик моделей"):
@@ -2718,124 +3169,184 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                 lines=10
             )
 
-        # Вкладка 4: Файловый менеджер моделей
-        with gr.TabItem("📁 Файловый менеджер"):
-            gr.Markdown("### Inventory всех моделей")
-            initial_inventory_rows, initial_inventory_status = list_model_inventory()
+        # Вкладка 4: Единый менеджер моделей и очистка кэша
+        with gr.TabItem("🧠 Модели и кэш"):
+            gr.Markdown(
+                "### Управление моделями (`ComfyUI/models`)\n"
+                "Единый список всех весов с поиском, сортировкой по размеру и мультивыбором для удаления."
+            )
+            init_m_rows, init_m_cb, init_m_summary, init_m_sel = refresh_models_view()
             with gr.Row():
-                btn_inventory_refresh = gr.Button("🔄 Обновить inventory", variant="secondary")
-                btn_inventory_delete = gr.Button("❌ Удалить выбранную модель", variant="stop")
-            model_inventory_table = gr.Dataframe(
-                headers=["Путь", "Статус", "Размер", "Источник", "Дата"],
+                models_search = gr.Textbox(
+                    label="Поиск по имени / URL",
+                    placeholder="например: qwen, flux, lora...",
+                    scale=3,
+                )
+                models_source_filter = gr.Dropdown(
+                    label="Источник",
+                    choices=["Все", "Только загрузчик", "Найденные на диске"],
+                    value="Все",
+                    scale=2,
+                )
+                models_folder_filter = gr.Dropdown(
+                    label="Папка",
+                    choices=["Все папки"] + list_model_folders(),
+                    value="Все папки",
+                    scale=2,
+                )
+                models_sort = gr.Dropdown(
+                    label="Сортировка",
+                    choices=["Самые тяжёлые", "Новые сверху", "По имени"],
+                    value="Самые тяжёлые",
+                    scale=2,
+                )
+                btn_models_refresh = gr.Button("🔄", variant="secondary", scale=1)
+
+            models_summary_md = gr.Markdown(init_m_summary)
+            models_table = gr.Dataframe(
+                headers=["Путь (models/…)", "Источник", "Размер", "Дата", "URL"],
                 datatype=["str", "str", "str", "str", "str"],
-                value=initial_inventory_rows,
-                label="Все веса в ComfyUI/models — зарегистрированные загрузки отмечены отдельно",
+                value=init_m_rows,
+                label="Модели на диске",
                 interactive=False,
                 type="array",
             )
-            selected_inventory_model = gr.Textbox(label="Выбранная модель", interactive=False)
-            delete_hf_cache = gr.Checkbox(
-                label="Также очистить HF cache репозитория (освобождает место)",
-                value=True,
-            )
-            inventory_status = gr.Markdown(initial_inventory_status)
 
-            gr.Markdown("#### Массовое удаление")
-            confirm_delete_all_models = gr.Checkbox(
-                label="Подтверждаю удаление всех моделей, зарегистрированных загрузчиком",
-                value=False,
+            gr.Markdown("#### 🗑️ Мультивыбор для удаления")
+            models_delete_selector = gr.CheckboxGroup(
+                label="Отметьте модели для удаления",
+                choices=init_m_cb.get("choices", []),
+                value=[],
             )
-            btn_delete_all_registered = gr.Button(
-                "🗑️ Удалить все зарегистрированные модели",
-                variant="stop",
-            )
+            models_selection_md = gr.Markdown(init_m_sel)
+            with gr.Row():
+                btn_models_select_all = gr.Button("☑️ Выбрать все видимые", variant="secondary")
+                btn_models_clear_sel = gr.Button("Снять выбор", variant="secondary")
+                models_delete_hf_cache = gr.Checkbox(
+                    label="Также очистить HF cache репозитория",
+                    value=True,
+                )
+                btn_models_delete_selected = gr.Button("❌ Удалить выбранные", variant="stop")
+            models_action_status = gr.Markdown("")
 
             gr.Markdown("---")
-            gr.Markdown("### Просмотр и удаление моделей")
-            with gr.Row():
-                folder_select = gr.Dropdown(choices=list_model_folders(), label="Выберите категорию моделей")
-                btn_refresh_folders = gr.Button("🔄 Обновить список категорий")
-                
-            model_files_table = gr.Dataframe(
-                headers=["Имя файла", "Размер"],
-                datatype=["str", "str"],
-                label="Файлы в выбранной категории",
+            gr.Markdown("### 🧹 Анализ и очистка кэша (`/workspace/.cache` и временные ZIP)")
+            init_cache_rows, init_cache_summary = get_cache_overview()
+            cache_table = gr.Dataframe(
+                headers=["Кэш", "Путь", "Размер"],
+                datatype=["str", "str", "str"],
+                value=init_cache_rows,
                 interactive=False,
                 type="array",
             )
-            
-            selected_file_name = gr.Textbox(label="Выбранный файл", interactive=False)
-            btn_delete_file = gr.Button("❌ Удалить выбранный файл", variant="stop")
-            file_manager_status = gr.Markdown("")
+            cache_summary_md = gr.Markdown(init_cache_summary)
+            cache_targets_cb = gr.CheckboxGroup(
+                label="Выберите кэши для очистки",
+                choices=[label for label, _ in _get_cache_targets()],
+                value=["Временные ZIP-архивы панели"],
+            )
+            with gr.Row():
+                btn_cache_refresh = gr.Button("🔄 Обновить размеры кэша", variant="secondary")
+                btn_cache_clear = gr.Button("🧹 Очистить выбранные кэши", variant="stop")
+            cache_action_status = gr.Markdown("")
 
-        # Вкладка 5: Полный файловый менеджер /workspace
+        # Вкладка 5: Улучшенный файловый менеджер /workspace
         with gr.TabItem("🗂️ Workspace"):
-            initial_ws_path, initial_ws_rows, initial_ws_status = list_workspace_files("")
+            initial_ws_path, initial_ws_rows, initial_ws_status = list_workspace_files_filtered("", "")
+
+            # Быстрые закладки (1 клик)
             with gr.Row():
-                workspace_path = gr.Textbox(label="Путь от /workspace", value=initial_ws_path, scale=4)
-                selected_workspace_entry = gr.Textbox(label="Выбрано", interactive=False, scale=2)
+                btn_ws_root = gr.Button("🏠 /workspace", size="sm")
+                btn_ws_models = gr.Button("📂 models", size="sm")
+                btn_ws_output = gr.Button("📂 output", size="sm")
+                btn_ws_input = gr.Button("📂 input", size="sm")
+                btn_ws_templates = gr.Button("📂 template_apis", size="sm")
+                btn_ws_workflows = gr.Button("📂 workflows", size="sm")
+                btn_ws_cache = gr.Button("📂 .cache", size="sm")
+                btn_ws_up = gr.Button("⬆️ Вверх", size="sm")
+                btn_ws_refresh = gr.Button("🔄", size="sm")
 
             with gr.Row():
-                btn_workspace_root = gr.Button("🏠 /workspace")
-                btn_workspace_up = gr.Button("⬆️ Вверх")
-                btn_workspace_open = gr.Button("📂 Открыть")
-                btn_workspace_refresh = gr.Button("🔄 Обновить")
+                workspace_path = gr.Textbox(label="Путь от /workspace", value=initial_ws_path, scale=3)
+                workspace_search = gr.Textbox(label="Фильтр в папке", placeholder="имя файла...", scale=2)
+                selected_workspace_entry = gr.Textbox(label="Выбрано", interactive=False, scale=2)
 
             workspace_table = gr.Dataframe(
                 headers=["Имя", "Тип", "Размер", "Изменен"],
                 datatype=["str", "str", "str", "str"],
                 value=initial_ws_rows,
-                label="Файлы и папки",
+                label="Клик по папке сразу открывает её; клик по файлу выбирает и открывает текстовые файлы в редакторе ниже",
                 interactive=False,
                 type="array",
             )
             workspace_status = gr.Markdown(initial_ws_status)
 
             with gr.Row():
-                btn_workspace_download = gr.Button("⬇️ Скачать выбранное", variant="primary")
+                workspace_direct_download = gr.DownloadButton(
+                    label="⬇️ Скачать файл (1 клик)",
+                    value=None,
+                    variant="primary",
+                    interactive=False,
+                )
+                btn_workspace_download_zip = gr.Button("📦 Упаковать папку в ZIP", variant="secondary")
+                workspace_download_file = gr.DownloadButton(
+                    label="⬇️ Скачать готовый ZIP",
+                    value=None,
+                    variant="primary",
+                )
                 btn_workspace_delete = gr.Button("❌ Удалить выбранное", variant="stop")
-            workspace_download_file = gr.DownloadButton(
-                label="⬇️ Скачать готовый файл",
-                value=None,
-                variant="primary",
-            )
             workspace_download_status = gr.Markdown("")
 
             with gr.Row():
+                workspace_rename_input = gr.Textbox(label="Новое имя (для переименования)", placeholder="new-name.json", scale=2)
+                btn_workspace_rename = gr.Button("✏️ Переименовать", scale=1)
+                workspace_new_folder = gr.Textbox(label="Новая папка", placeholder="folder-name", scale=2)
+                btn_workspace_mkdir = gr.Button("📁 Создать папку", scale=1)
+
+            with gr.Accordion("📝 Просмотр / редактирование текстового файла (.json, .txt, .log, .yaml)", open=False):
+                workspace_editor_status = gr.Markdown("Кликните на текстовый или JSON файл в таблице выше.")
+                workspace_editor_text = gr.TextArea(
+                    label="Содержимое файла",
+                    value="",
+                    lines=14,
+                    interactive=True,
+                )
+                btn_workspace_save_text = gr.Button("💾 Сохранить изменения", variant="primary")
+
+            with gr.Row():
                 workspace_upload = gr.File(
-                    label="Загрузить файлы в текущую папку",
+                    label="Быстрая загрузка небольших файлов в текущую папку",
                     file_count="multiple",
                     type="filepath",
                 )
                 btn_workspace_upload = gr.Button("⬆️ Загрузить", variant="primary")
 
-            gr.Markdown("### 🚚 Надежная загрузка больших файлов")
-            gr.HTML(
-                """
-                <div style="padding:12px;border:1px solid var(--border-color-primary);border-radius:8px">
-                  <label>Папка назначения от /workspace</label>
-                  <input id="chunk-upload-destination" value="ComfyUI/input"
-                         style="display:block;width:100%;margin:6px 0 10px;padding:8px" />
-                  <input id="chunk-upload-files" type="file" multiple style="display:block;margin-bottom:10px" />
-                  <button id="chunk-upload-button" class="lg primary svelte-cmf5ev">⬆️ Загрузить частями</button>
-                  <div id="chunk-upload-status" style="margin-top:10px">Файл будет передаваться частями по 4 MB.</div>
-                </div>
-                """
-            )
+            with gr.Accordion("🚚 Надежная загрузка больших файлов (частями по 4 MB)", open=False):
+                gr.HTML(
+                    """
+                    <div style="padding:12px;border:1px solid var(--border-color-primary);border-radius:8px">
+                      <label>Папка назначения от /workspace</label>
+                      <input id="chunk-upload-destination" value="ComfyUI/input"
+                             style="display:block;width:100%;margin:6px 0 10px;padding:8px" />
+                      <input id="chunk-upload-files" type="file" multiple style="display:block;margin-bottom:10px" />
+                      <button id="chunk-upload-button" class="lg primary svelte-cmf5ev">⬆️ Загрузить частями</button>
+                      <div style="width:100%;height:8px;background:var(--border-color-primary);border-radius:4px;overflow:hidden;margin-top:10px">
+                        <div id="chunk-upload-bar-fill" style="width:0%;height:100%;background:linear-gradient(90deg,#f97316,#22c55e);transition:width .25s ease"></div>
+                      </div>
+                      <div id="chunk-upload-status" style="margin-top:8px">Файл будет передаваться частями по 4 MB.</div>
+                    </div>
+                    """
+                )
 
-            with gr.Row():
-                workspace_new_folder = gr.Textbox(label="Новая папка", placeholder="folder-name")
-                btn_workspace_mkdir = gr.Button("📁 Создать папку")
-
-            gr.Markdown("### Terminal")
-            workspace_command = gr.Textbox(label="Команда", placeholder="ls -lah")
-            btn_workspace_command = gr.Button("▶️ Выполнить", variant="primary")
-            workspace_terminal_output = gr.TextArea(
-                label="Вывод",
-                value="",
-                interactive=False,
-                lines=14,
-            )
+            with gr.Accordion("💻 Terminal", open=False):
+                workspace_command = gr.Textbox(label="Команда", placeholder="ls -lah")
+                btn_workspace_command = gr.Button("▶️ Выполнить", variant="primary")
+                workspace_terminal_output = gr.TextArea(
+                    label="Вывод",
+                    value="",
+                    interactive=False,
+                    lines=12,
+                )
 
         # Вкладка 6: Установка кастомных нод
         with gr.TabItem("🧩 Установка Custom Nodes"):
@@ -2863,45 +3374,6 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                 interactive=False,
                 lines=15
             )
-
-        # Вкладка 7: Мои загрузки
-        with gr.TabItem("📋 Мои загрузки"):
-            gr.Markdown(
-                "### Модели, скачанные через загрузчик\n"
-                "Здесь показаны только те модели, которые были загружены через панель. "
-                "Вы можете удалить любую модель в один клик — файл будет удалён с диска, "
-                "а запись убрана из реестра."
-            )
-            my_dl_initial_rows, my_dl_initial_summary = list_my_downloads()
-            with gr.Row():
-                btn_my_dl_refresh = gr.Button("🔄 Обновить список", variant="secondary")
-                btn_my_dl_delete = gr.Button("❌ Удалить выбранную модель", variant="stop")
-            my_dl_table = gr.Dataframe(
-                headers=["Путь (models/…)", "Статус", "Размер", "Источник", "Дата загрузки"],
-                datatype=["str", "str", "str", "str", "str"],
-                value=my_dl_initial_rows,
-                label="Загруженные модели — новые сверху",
-                interactive=False,
-                type="array",
-            )
-            my_dl_selected = gr.Textbox(label="Выбранная модель", interactive=False)
-            my_dl_hf_cache = gr.Checkbox(
-                label="Также удалить HF cache репозитория (освобождает место на диске)",
-                value=True,
-            )
-            my_dl_status = gr.Markdown(my_dl_initial_summary)
-
-            gr.Markdown("---")
-            gr.Markdown("### 🗑️ Массовое удаление")
-            my_dl_confirm_all = gr.Checkbox(
-                label="Подтверждаю: удалить ВСЕ загруженные модели с диска",
-                value=False,
-            )
-            btn_my_dl_delete_all = gr.Button(
-                "🗑️ Удалить все загруженные модели",
-                variant="stop",
-            )
-            my_dl_mass_status = gr.Markdown("")
 
         # Вкладка 8: Пакетная генерация (серверный Batch Prompt Runner)
         with gr.TabItem("📦 Пакетная генерация"):
@@ -3000,9 +3472,13 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
     def periodic_status_update():
         status, pid = get_comfy_status()
         stats = get_system_stats()
-        return status, pid, stats
+        banner = get_top_status_banner_html()
+        return status, pid, stats, banner
 
-    auto_refresh_timer.tick(periodic_status_update, outputs=[status_indicator, pid_indicator, system_stats_box])
+    auto_refresh_timer.tick(
+        periodic_status_update,
+        outputs=[status_indicator, pid_indicator, system_stats_box, top_status_banner],
+    )
 
     # Автообновление логов и прогресса скачивания / пакетной генерации
     log_refresh_timer = gr.Timer(value=3)
@@ -3075,30 +3551,21 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
 
     def refresh_archive_jobs():
         output_path, output_status = get_archive_job_result("output")
-        output_single_path, output_single_status = get_archive_job_result("output_single")
         workspace_path_value, workspace_download_message = get_archive_job_result("workspace")
         return (
-            output_path,
-            output_status,
             workspace_path_value,
             workspace_download_message,
             output_path,
             output_status,
-            output_single_path,
-            output_single_status,
         )
 
     archive_refresh_timer.tick(
         refresh_archive_jobs,
         outputs=[
-            output_download_file,
-            output_download_status,
             workspace_download_file,
             workspace_download_status,
             output_all_download_file,
             output_all_download_status,
-            output_selected_download_file,
-            output_selected_download_status,
         ],
     )
 
@@ -3107,56 +3574,77 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
     btn_restart.click(restart_comfy, inputs=[comfy_args], outputs=[status_indicator])
     btn_stop.click(stop_comfy, outputs=[status_indicator])
     btn_install.click(run_installation, outputs=[status_indicator])
-    btn_download_output.click(
-        download_comfy_output_folder,
-        outputs=[output_download_file, output_download_status],
-    )
 
-    # Output gallery
-    def refresh_output_gallery():
-        gallery, videos, status = build_output_gallery()
-        return gallery, videos, status
-
+    # Output gallery (фильтры, PNG-метаданные, 1-клик скачивание, удаление, умный ZIP)
     btn_output_refresh.click(
-        refresh_output_gallery,
+        build_filtered_output_gallery,
+        inputs=[output_search, output_limit],
+        outputs=[output_gallery, output_video_table, output_listing_status],
+    )
+    output_search.submit(
+        build_filtered_output_gallery,
+        inputs=[output_search, output_limit],
+        outputs=[output_gallery, output_video_table, output_listing_status],
+    )
+    output_limit.change(
+        build_filtered_output_gallery,
+        inputs=[output_search, output_limit],
         outputs=[output_gallery, output_video_table, output_listing_status],
     )
     output_gallery.select(
-        gallery_select_output,
-        outputs=[selected_output_file, output_preview_full, output_preview_status],
+        gallery_select_output_v2,
+        outputs=[selected_output_file, output_preview_full, output_preview_status, output_selected_download_file],
     )
     output_video_table.select(
-        video_table_select_output,
+        video_table_select_output_v2,
         inputs=[output_video_table],
-        outputs=[selected_output_file, output_preview_video, output_preview_status],
+        outputs=[selected_output_file, output_preview_video, output_preview_status, output_selected_download_file],
     )
-    btn_output_download_selected.click(
-        download_output_selected,
-        inputs=[selected_output_file],
-        outputs=[output_selected_download_file, output_selected_download_status],
+    btn_output_delete_selected.click(
+        delete_selected_output_file,
+        inputs=[selected_output_file, output_search, output_limit],
+        outputs=[
+            output_gallery,
+            output_video_table,
+            output_listing_status,
+            selected_output_file,
+            output_preview_full,
+            output_preview_status,
+            output_selected_download_file,
+        ],
     )
-    btn_output_download_all.click(
-        download_comfy_output_folder,
+    btn_output_build_zip.click(
+        download_filtered_output_zip,
+        inputs=[output_search, output_limit],
         outputs=[output_all_download_file, output_all_download_status],
     )
-    
+    btn_output_clear.click(
+        clear_output_files,
+        inputs=[output_clear_confirm, output_search, output_limit],
+        outputs=[output_gallery, output_video_table, output_listing_status, output_clear_status, output_clear_confirm],
+    )
+
     def refresh_dashboard(num_lines):
         status, pid = get_comfy_status()
         stats = get_system_stats()
         logs = read_logs(num_lines)
-        return status, pid, stats, logs
-        
-    btn_refresh.click(periodic_status_update, outputs=[status_indicator, pid_indicator, system_stats_box])
+        banner = get_top_status_banner_html()
+        return status, pid, stats, logs, banner
+
+    btn_refresh.click(
+        periodic_status_update,
+        outputs=[status_indicator, pid_indicator, system_stats_box, top_status_banner],
+    )
     btn_refresh_logs.click(read_logs, inputs=[lines_slider], outputs=[log_output])
-    
+
     # Показываем только факт наличия Secrets, не их значения.
     btn_refresh_secrets.click(get_secret_status, outputs=[secret_status])
-    
+
     # Скачивание моделей
     btn_download.click(
-        run_download_model, 
-        inputs=[model_url, dest_folder, custom_filename], 
-        outputs=[download_status]
+        run_download_model,
+        inputs=[model_url, dest_folder, custom_filename],
+        outputs=[download_status],
     )
     btn_batch_download.click(
         run_download_batch,
@@ -3169,90 +3657,75 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
         msg = cancel_download()
         return msg, msg
 
-    btn_cancel_download1.click(
-        handle_cancel,
-        outputs=[download_status, batch_download_status]
+    btn_cancel_download1.click(handle_cancel, outputs=[download_status, batch_download_status])
+    btn_cancel_download2.click(handle_cancel, outputs=[download_status, batch_download_status])
+
+    # Единый менеджер моделей и кэша
+    _models_filter_inputs = [models_search, models_source_filter, models_folder_filter, models_sort]
+    _models_view_outputs = [models_table, models_delete_selector, models_summary_md, models_selection_md]
+
+    btn_models_refresh.click(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
+    models_search.submit(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
+    models_source_filter.change(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
+    models_folder_filter.change(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
+    models_sort.change(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
+
+    models_delete_selector.change(
+        summarize_selected_models,
+        inputs=[models_delete_selector],
+        outputs=[models_selection_md],
     )
-    btn_cancel_download2.click(
-        handle_cancel,
-        outputs=[download_status, batch_download_status]
+    btn_models_select_all.click(
+        select_all_visible_models,
+        inputs=_models_filter_inputs,
+        outputs=[models_delete_selector, models_selection_md],
+    )
+    btn_models_clear_sel.click(
+        lambda: ([], "Выбрано для удаления: **0** файлов (0 B)"),
+        outputs=[models_delete_selector, models_selection_md],
+    )
+    btn_models_delete_selected.click(
+        delete_selected_models_multi,
+        inputs=[models_delete_selector, models_delete_hf_cache, *_models_filter_inputs],
+        outputs=[models_action_status, *_models_view_outputs],
+    )
+    btn_cache_refresh.click(get_cache_overview, outputs=[cache_table, cache_summary_md])
+    btn_cache_clear.click(
+        clear_selected_caches,
+        inputs=[cache_targets_cb],
+        outputs=[cache_table, cache_summary_md, cache_action_status],
     )
 
-    # Файловый менеджер
-    btn_inventory_refresh.click(
-        list_model_inventory,
-        outputs=[model_inventory_table, inventory_status],
-    )
-    model_inventory_table.select(
-        select_model_inventory_entry,
-        inputs=[model_inventory_table],
-        outputs=[selected_inventory_model],
-    )
-    btn_inventory_delete.click(
-        delete_inventory_model,
-        inputs=[selected_inventory_model, delete_hf_cache],
-        outputs=[inventory_status, model_inventory_table, selected_inventory_model],
-    )
-    btn_delete_all_registered.click(
-        delete_all_registered_models,
-        inputs=[confirm_delete_all_models, delete_hf_cache],
-        outputs=[inventory_status, model_inventory_table, confirm_delete_all_models],
-    )
-
-    def update_file_list(folder):
-        return browse_folder(folder)
-        
-    folder_select.change(update_file_list, inputs=[folder_select], outputs=[model_files_table])
-    
-    btn_refresh_folders.click(
-        lambda: gr.Dropdown(choices=list_model_folders()), 
-        outputs=[folder_select]
-    )
-    
-    # Выбор строки в таблице
-    def select_file_from_table(table_data, evt: gr.SelectData):
-        row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-        return table_cell_value(table_data, row_index)
-        
-    model_files_table.select(select_file_from_table, inputs=[model_files_table], outputs=[selected_file_name])
-    
-    btn_delete_file.click(
-        delete_model_file, 
-        inputs=[folder_select, selected_file_name], 
-        outputs=[file_manager_status, model_files_table]
-    )
-
-    # Полный файловый менеджер /workspace
+    # Улучшенный Workspace
+    _ws_nav_outputs = [
+        workspace_path,
+        workspace_table,
+        workspace_status,
+        selected_workspace_entry,
+        workspace_rename_input,
+        workspace_direct_download,
+        workspace_editor_text,
+        workspace_editor_status,
+    ]
     workspace_table.select(
-        select_workspace_entry,
-        inputs=[workspace_table],
-        outputs=[selected_workspace_entry, workspace_status],
+        workspace_click_row,
+        inputs=[workspace_path, workspace_search, workspace_table],
+        outputs=_ws_nav_outputs,
     )
-    workspace_path.submit(
-        workspace_path_view,
-        inputs=[workspace_path],
-        outputs=[workspace_path, workspace_table, workspace_status, selected_workspace_entry],
-    )
-    btn_workspace_root.click(
-        workspace_root_view,
-        outputs=[workspace_path, workspace_table, workspace_status, selected_workspace_entry],
-    )
-    btn_workspace_up.click(
-        workspace_parent_view,
-        inputs=[workspace_path],
-        outputs=[workspace_path, workspace_table, workspace_status, selected_workspace_entry],
-    )
-    btn_workspace_open.click(
-        workspace_open_view,
-        inputs=[workspace_path, selected_workspace_entry],
-        outputs=[workspace_path, workspace_table, workspace_status, selected_workspace_entry],
-    )
-    btn_workspace_refresh.click(
-        workspace_path_view,
-        inputs=[workspace_path],
-        outputs=[workspace_path, workspace_table, workspace_status, selected_workspace_entry],
-    )
-    btn_workspace_download.click(
+    workspace_path.submit(workspace_nav_view, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
+    workspace_search.submit(workspace_nav_view, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
+    btn_ws_refresh.click(workspace_nav_view, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
+    btn_ws_up.click(workspace_parent_nav, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
+
+    btn_ws_root.click(lambda: workspace_nav_view(""), outputs=_ws_nav_outputs)
+    btn_ws_models.click(lambda: workspace_nav_view("ComfyUI/models"), outputs=_ws_nav_outputs)
+    btn_ws_output.click(lambda: workspace_nav_view("ComfyUI/output"), outputs=_ws_nav_outputs)
+    btn_ws_input.click(lambda: workspace_nav_view("ComfyUI/input"), outputs=_ws_nav_outputs)
+    btn_ws_templates.click(lambda: workspace_nav_view("ComfyUI/template_apis"), outputs=_ws_nav_outputs)
+    btn_ws_workflows.click(lambda: workspace_nav_view("ComfyUI/user/default/workflows"), outputs=_ws_nav_outputs)
+    btn_ws_cache.click(lambda: workspace_nav_view(".cache"), outputs=_ws_nav_outputs)
+
+    btn_workspace_download_zip.click(
         workspace_download_selected,
         inputs=[workspace_path, selected_workspace_entry],
         outputs=[workspace_download_file, workspace_download_status],
@@ -3267,10 +3740,20 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
         inputs=[workspace_path, workspace_new_folder],
         outputs=[workspace_status, workspace_table],
     )
+    btn_workspace_rename.click(
+        workspace_rename_selected,
+        inputs=[workspace_path, workspace_search, selected_workspace_entry, workspace_rename_input],
+        outputs=[workspace_status, workspace_table, selected_workspace_entry],
+    )
     btn_workspace_delete.click(
         workspace_delete_selected,
         inputs=[workspace_path, selected_workspace_entry],
         outputs=[workspace_status, workspace_table, selected_workspace_entry],
+    )
+    btn_workspace_save_text.click(
+        workspace_save_editor,
+        inputs=[workspace_path, selected_workspace_entry, workspace_editor_text],
+        outputs=[workspace_editor_status],
     )
     btn_workspace_command.click(
         run_workspace_command,
@@ -3284,47 +3767,16 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
     )
 
     # Установка кастомных нод
-    btn_install_node.click(
-        install_custom_node,
-        inputs=[node_git_url],
-        outputs=[node_install_status]
-    )
-    btn_install_sparkvsr.click(
-        install_sparkvsr,
-        outputs=[node_install_status]
-    )
-    btn_install_seedvr2.click(
-        install_seedvr2,
-        outputs=[node_install_status]
-    )
+    btn_install_node.click(install_custom_node, inputs=[node_git_url], outputs=[node_install_status])
+    btn_install_sparkvsr.click(install_sparkvsr, outputs=[node_install_status])
+    btn_install_seedvr2.click(install_seedvr2, outputs=[node_install_status])
     btn_refresh_node_log.click(get_node_logs, outputs=[node_log_output])
-
-    # Мои загрузки
-    my_dl_table.select(
-        select_my_download,
-        inputs=[my_dl_table],
-        outputs=[my_dl_selected],
-    )
-    btn_my_dl_refresh.click(
-        list_my_downloads,
-        outputs=[my_dl_table, my_dl_status],
-    )
-    btn_my_dl_delete.click(
-        delete_my_download,
-        inputs=[my_dl_selected, my_dl_hf_cache],
-        outputs=[my_dl_mass_status, my_dl_table, my_dl_status, my_dl_selected],
-    )
-    btn_my_dl_delete_all.click(
-        delete_all_my_downloads,
-        inputs=[my_dl_confirm_all, my_dl_hf_cache],
-        outputs=[my_dl_mass_status, my_dl_table, my_dl_status, my_dl_confirm_all],
-    )
 
     # Инициализация при загрузке страницы
     demo.load(
-        fn=refresh_dashboard, 
-        inputs=[lines_slider], 
-        outputs=[status_indicator, pid_indicator, system_stats_box, log_output]
+        fn=refresh_dashboard,
+        inputs=[lines_slider],
+        outputs=[status_indicator, pid_indicator, system_stats_box, log_output, top_status_banner],
     )
     demo.load(fn=None, js=CHUNK_UPLOADER_JS)
 
@@ -3339,6 +3791,6 @@ if __name__ == "__main__":
         demo,
         path="/",
         auth=auth,
-        allowed_paths=[FILE_DOWNLOAD_DIR, OUTPUT_DIR],
+        allowed_paths=[FILE_MANAGER_ROOT, FILE_DOWNLOAD_DIR, OUTPUT_DIR],
     )
     uvicorn.run(mounted_app, host="0.0.0.0", port=7860)

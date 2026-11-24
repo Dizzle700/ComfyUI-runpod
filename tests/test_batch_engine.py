@@ -43,6 +43,39 @@ class BatchEngineTests(unittest.TestCase):
         self.assertEqual(nodes[0]["input_key"], "text")
         self.assertTrue(nodes[0]["label"].startswith("⭐"))
 
+    def test_detect_prompt_nodes_respects_comfy_switch_node(self):
+        qwen_switch_wf = {
+            "459:471": {
+                "class_type": "TextGenerate",
+                "inputs": {
+                    "prompt": "A young woman with long wavy brown hair stands against a studio wall",
+                    "system_prompt": ["459:475", 0],
+                },
+            },
+            "459:475": {
+                "class_type": "PrimitiveStringMultiline",
+                "inputs": {
+                    "value": "# Image Prompt Rewriting Expert\nYou turn a user's image request into a detailed prompt",
+                },
+            },
+            "459:474": {
+                "class_type": "ComfySwitchNode",
+                "inputs": {
+                    "switch": False,
+                    "on_false": "A photorealistic low-angle shot looking up at a young woman posing outdoors",
+                    "on_true": ["459:471", 0],
+                },
+            },
+        }
+        nodes_false = engine.detect_prompt_nodes(qwen_switch_wf)
+        self.assertEqual(nodes_false[0]["node_id"], "459:474")
+        self.assertEqual(nodes_false[0]["input_key"], "on_false")
+
+        qwen_switch_wf["459:474"]["inputs"]["switch"] = True
+        nodes_true = engine.detect_prompt_nodes(qwen_switch_wf)
+        self.assertEqual(nodes_true[0]["node_id"], "459:471")
+        self.assertEqual(nodes_true[0]["input_key"], "prompt")
+
     def test_extract_model_name_and_sanitize(self):
         self.assertEqual(engine.extract_model_name(SAMPLE_WORKFLOW), "krea2_turbo_fp8_scaled")
         self.assertEqual(engine.sanitize_folder_name("My Model: v2/beta"), "My_Model_v2beta")
