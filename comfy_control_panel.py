@@ -1157,36 +1157,7 @@ def list_model_folders():
     folders = [f for f in os.listdir(models_root) if os.path.isdir(os.path.join(models_root, f))]
     return sorted(folders)
 
-def browse_folder(folder_name):
-    if not folder_name:
-        return []
-    
-    target_dir = os.path.join(COMFY_DIR, "models", folder_name)
-    if not os.path.exists(target_dir):
-        return []
-        
-    files_data = []
-    for entry in os.scandir(target_dir):
-        if entry.is_file():
-            size_mb = entry.stat().st_size / (1024 * 1024)
-            files_data.append([entry.name, f"{size_mb:.2f} MB"])
-            
-    return sorted(files_data, key=lambda x: x[0])
 
-def delete_model_file(folder_name, file_name):
-    if not folder_name or not file_name:
-        return "Не выбрана папка или файл", []
-
-    try:
-        file_path, normalized = resolve_model_inventory_path(os.path.join(folder_name, file_name))
-        if os.path.isfile(file_path) and not os.path.islink(file_path):
-            os.remove(file_path)
-            remove_registry_record(normalized)
-            updated_list = browse_folder(folder_name)
-            return f"Файл {file_name} успешно удален.", updated_list
-        return "Файл не найден.", browse_folder(folder_name)
-    except Exception as e:
-        return f"Не удалось удалить файл: {str(e)}", browse_folder(folder_name)
 
 
 MODEL_REGISTRY_PATH = os.path.join(COMFY_DIR, "models", ".download-registry.sqlite3")
@@ -1243,52 +1214,8 @@ def resolve_model_inventory_path(relative_path):
     return target_path, normalized
 
 
-def list_model_inventory():
-    models_root = os.path.join(COMFY_DIR, "models")
-    registry = read_model_registry()
-    inventory = {}
-    if os.path.isdir(models_root):
-        for root, _, files in os.walk(models_root):
-            for file_name in files:
-                if os.path.splitext(file_name)[1].lower() not in MODEL_FILE_EXTENSIONS:
-                    continue
-                full_path = os.path.join(root, file_name)
-                if os.path.islink(full_path) or not os.path.isfile(full_path):
-                    continue
-                relative_path = os.path.relpath(full_path, models_root)
-                try:
-                    stat = os.stat(full_path)
-                except OSError:
-                    continue
-                record = registry.get(relative_path)
-                inventory[relative_path] = [
-                    relative_path,
-                    "Загрузчик" if record else "Найден на диске",
-                    format_file_size(stat.st_size),
-                    record["source_url"] if record else "—",
-                    record["downloaded_at"] if record else time.strftime(
-                        "%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)
-                    ),
-                    record["downloaded_at"] if record else f"0-{stat.st_mtime:020.3f}",
-                ]
-    for relative_path, record in registry.items():
-        if relative_path not in inventory:
-            inventory[relative_path] = [
-                relative_path,
-                "Отсутствует",
-                format_file_size(record["size_bytes"]),
-                record["source_url"],
-                record["downloaded_at"],
-                record["downloaded_at"],
-            ]
-    rows = sorted(inventory.values(), key=lambda row: row[5], reverse=True)
-    display_rows = [row[:5] for row in rows]
-    return display_rows, f"Моделей в inventory: **{len(display_rows)}**, зарегистрировано загрузчиком: **{len(registry)}**"
 
 
-def select_model_inventory_entry(table_data, evt: gr.SelectData):
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    return table_cell_value(table_data, row_index)
 
 
 def remove_registry_record(relative_path):
@@ -1317,183 +1244,17 @@ def remove_huggingface_repo_cache(source_url):
     return False
 
 
-def delete_inventory_model(relative_path, delete_hf_cache):
-    if not relative_path:
-        rows, _ = list_model_inventory()
-        return "Выберите модель.", rows, ""
-    if download_job_lock.locked():
-        rows, _ = list_model_inventory()
-        return "Дождитесь завершения загрузки моделей.", rows, relative_path
-    try:
-        registry = read_model_registry()
-        record = registry.get(relative_path)
-        target_path, normalized = resolve_model_inventory_path(relative_path)
-        removed_file = False
-        if os.path.isfile(target_path) and not os.path.islink(target_path):
-            os.remove(target_path)
-            removed_file = True
-        remove_registry_record(normalized)
-        cache_removed = bool(
-            delete_hf_cache and record and remove_huggingface_repo_cache(record["source_url"])
-        )
-        rows, summary = list_model_inventory()
-        details = []
-        if removed_file:
-            details.append("файл удалён")
-        else:
-            details.append("запись очищена; файла уже не было")
-        if cache_removed:
-            details.append("HF cache репозитория очищен")
-        return f"✅ `{normalized}`: {', '.join(details)}. {summary}", rows, ""
-    except Exception as exc:
-        rows, _ = list_model_inventory()
-        return f"Ошибка удаления: {exc}", rows, relative_path
 
 
-def delete_all_registered_models(confirmed, delete_hf_cache):
-    if not confirmed:
-        rows, _ = list_model_inventory()
-        return "Сначала включите подтверждение удаления.", rows, False
-    if download_job_lock.locked():
-        rows, _ = list_model_inventory()
-        return "Дождитесь завершения загрузки моделей.", rows, False
-    registry = read_model_registry()
-    removed = 0
-    failed = 0
-    source_urls = set()
-    for relative_path, record in registry.items():
-        try:
-            target_path, normalized = resolve_model_inventory_path(relative_path)
-            if os.path.isfile(target_path) and not os.path.islink(target_path):
-                os.remove(target_path)
-                removed += 1
-            remove_registry_record(normalized)
-            source_urls.add(record["source_url"])
-        except Exception:
-            failed += 1
-    caches_removed = 0
-    if delete_hf_cache:
-        for source_url in source_urls:
-            try:
-                caches_removed += int(remove_huggingface_repo_cache(source_url))
-            except OSError:
-                failed += 1
-    rows, summary = list_model_inventory()
-    return (
-        f"Удалено зарегистрированных моделей: **{removed}**; HF caches: **{caches_removed}**; ошибок: **{failed}**. {summary}",
-        rows,
-        False,
-    )
 
 # --- Вкладка "Мои загрузки" -------------------------------------------------
 
-def list_my_downloads():
-    """Возвращает только модели из реестра загрузок (скачанные через UI/загрузчик)."""
-    registry = read_model_registry()
-    models_root = os.path.join(COMFY_DIR, "models")
-    rows = []
-    for relative_path, record in registry.items():
-        full_path = os.path.join(models_root, relative_path)
-        on_disk = os.path.isfile(full_path) and not os.path.islink(full_path)
-        try:
-            disk_size = os.path.getsize(full_path) if on_disk else record["size_bytes"]
-        except OSError:
-            disk_size = record["size_bytes"]
-        rows.append([
-            relative_path,
-            "✅ На диске" if on_disk else "❌ Отсутствует",
-            format_file_size(disk_size),
-            record["source_url"],
-            record["downloaded_at"],
-        ])
-    rows.sort(key=lambda r: r[4], reverse=True)
-    total_size = sum(
-        os.path.getsize(os.path.join(models_root, r[0]))
-        for r in rows
-        if os.path.isfile(os.path.join(models_root, r[0]))
-    )
-    summary = (
-        f"Загружено моделей: **{len(rows)}** · "
-        f"Занимают на диске: **{format_file_size(total_size)}**"
-    )
-    return rows, summary
 
 
-def select_my_download(table_data, evt: gr.SelectData):
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    return table_cell_value(table_data, row_index)
 
 
-def delete_my_download(relative_path, delete_hf_cache):
-    """Удалить одну загруженную модель с диска и из реестра."""
-    if not relative_path:
-        rows, summary = list_my_downloads()
-        return "Выберите модель из таблицы.", rows, summary, ""
-    if download_job_lock.locked():
-        rows, summary = list_my_downloads()
-        return "Дождитесь завершения текущей загрузки.", rows, summary, relative_path
-    try:
-        registry = read_model_registry()
-        record = registry.get(relative_path)
-        target_path, normalized = resolve_model_inventory_path(relative_path)
-        removed_file = False
-        if os.path.isfile(target_path) and not os.path.islink(target_path):
-            os.remove(target_path)
-            removed_file = True
-        remove_registry_record(normalized)
-        cache_removed = bool(
-            delete_hf_cache and record and remove_huggingface_repo_cache(record["source_url"])
-        )
-        rows, summary = list_my_downloads()
-        details = []
-        if removed_file:
-            details.append("файл удалён с диска")
-        else:
-            details.append("запись очищена; файла уже не было")
-        if cache_removed:
-            details.append("HF cache очищен")
-        return f"✅ `{normalized}`: {', '.join(details)}.", rows, summary, ""
-    except Exception as exc:
-        rows, summary = list_my_downloads()
-        return f"Ошибка удаления: {exc}", rows, summary, relative_path
 
 
-def delete_all_my_downloads(confirmed, delete_hf_cache):
-    """Удалить все загруженные модели с диска и очистить реестр."""
-    if not confirmed:
-        rows, summary = list_my_downloads()
-        return "⚠️ Сначала поставьте галочку подтверждения.", rows, summary, False
-    if download_job_lock.locked():
-        rows, summary = list_my_downloads()
-        return "Дождитесь завершения текущей загрузки.", rows, summary, False
-    registry = read_model_registry()
-    removed = 0
-    failed = 0
-    source_urls = set()
-    for relative_path, record in registry.items():
-        try:
-            target_path, normalized = resolve_model_inventory_path(relative_path)
-            if os.path.isfile(target_path) and not os.path.islink(target_path):
-                os.remove(target_path)
-                removed += 1
-            remove_registry_record(normalized)
-            source_urls.add(record["source_url"])
-        except Exception:
-            failed += 1
-    caches_removed = 0
-    if delete_hf_cache:
-        for source_url in source_urls:
-            try:
-                caches_removed += int(remove_huggingface_repo_cache(source_url))
-            except OSError:
-                failed += 1
-    rows, summary = list_my_downloads()
-    return (
-        f"Удалено файлов: **{removed}** · HF caches: **{caches_removed}** · ошибок: **{failed}**",
-        rows,
-        summary,
-        False,
-    )
 
 
 # Полный файловый менеджер для Gradio Control Panel.
@@ -1552,26 +1313,7 @@ def list_workspace_files(path):
     except Exception as exc:
         return path or "", [], f"Ошибка: {exc}"
 
-def workspace_parent(path):
-    try:
-        _, relative_path = resolve_workspace_path(path)
-        return list_workspace_files(os.path.dirname(relative_path) if relative_path else "")
-    except Exception as exc:
-        return path or "", [], f"Ошибка: {exc}"
 
-def workspace_open_selected(path, selected_name):
-    if not selected_name:
-        return list_workspace_files(path)
-    try:
-        _, relative_path = resolve_workspace_path(path)
-        target_path = os.path.join(relative_path, selected_name)
-        absolute_path, normalized = resolve_workspace_path(target_path)
-        if os.path.isdir(absolute_path):
-            return list_workspace_files(normalized)
-        current_path, rows, _ = list_workspace_files(relative_path)
-        return current_path, rows, f"Выбран файл: {selected_name}"
-    except Exception as exc:
-        return path or "", [], f"Ошибка: {exc}"
 
 def table_cell_value(table_data, row_index, column_index=0):
     """Read a Dataframe cell for both Gradio array and pandas payloads."""
@@ -1586,30 +1328,10 @@ def table_cell_value(table_data, row_index, column_index=0):
     except (IndexError, KeyError, TypeError, AttributeError):
         return ""
 
-def select_workspace_entry(table_data, evt: gr.SelectData):
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    selected_name = table_cell_value(table_data, row_index)
-    if selected_name:
-        return selected_name, f"Выбрано: **{selected_name}**. Для входа в папку нажмите «📂 Открыть»."
-    return "", "Не удалось определить выбранную строку. Обновите список и попробуйте снова."
 
-def workspace_root_view():
-    path, rows, status = list_workspace_files("")
-    return path, rows, status, ""
 
-def workspace_path_view(path):
-    current_path, rows, status = list_workspace_files(path)
-    return current_path, rows, status, ""
 
-def workspace_parent_view(path):
-    current_path, rows, status = workspace_parent(path)
-    return current_path, rows, status, ""
 
-def workspace_open_view(path, selected_name):
-    previous_path = normalize_workspace_path(path)
-    current_path, rows, status = workspace_open_selected(path, selected_name)
-    selection = "" if current_path != previous_path else selected_name
-    return current_path, rows, status, selection
 
 STORED_ZIP_EXTENSIONS = {
     ".7z", ".avi", ".bz2", ".ckpt", ".flac", ".gif", ".gz", ".jpeg",
@@ -1793,17 +1515,6 @@ def prepare_single_file(source_path, progress):
     return destination
 
 
-def download_comfy_output_folder():
-    if not os.path.isdir(OUTPUT_DIR):
-        return None, f"Папка результатов не найдена: {OUTPUT_DIR}"
-    if not any(files for _, _, files in os.walk(OUTPUT_DIR)):
-        return None, f"Папка результатов пуста: {OUTPUT_DIR}"
-
-    def worker(progress):
-        archive_path = make_zip_from_folder(OUTPUT_DIR, progress)
-        return archive_path, "✅ ZIP готов. Нажмите «Скачать готовый ZIP»."
-
-    return start_archive_job("output", "⏳ Создаём output ZIP в фоне.", worker)
 
 
 def workspace_download_selected(path, selected_name):
@@ -1861,135 +1572,13 @@ def output_file_kind(path):
     return "Файл"
 
 
-def list_output_files():
-    if not os.path.isdir(OUTPUT_DIR):
-        return [], f"Папка output пока не создана: `{OUTPUT_DIR}`"
-    rows = []
-    for root, _, files in os.walk(OUTPUT_DIR):
-        for file_name in files:
-            full_path = os.path.join(root, file_name)
-            if os.path.islink(full_path) or not os.path.isfile(full_path):
-                continue
-            try:
-                stat = os.stat(full_path)
-            except OSError:
-                continue
-            relative_path = os.path.relpath(full_path, OUTPUT_DIR)
-            rows.append([
-                relative_path,
-                output_file_kind(full_path),
-                format_file_size(stat.st_size),
-                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
-                stat.st_mtime,
-            ])
-    rows.sort(key=lambda row: (-row[4], row[0].lower()))
-    display_rows = [row[:4] for row in rows]
-    return display_rows, f"Найдено файлов: **{len(display_rows)}**"
-
-def build_output_gallery():
-    """Собирает список (path, caption) для Gradio Gallery — изображения и видео."""
-    if not os.path.isdir(OUTPUT_DIR):
-        return [], [], "Папка output пока не создана."
-    items = []
-    for root, _, files in os.walk(OUTPUT_DIR):
-        for file_name in files:
-            full_path = os.path.join(root, file_name)
-            if os.path.islink(full_path) or not os.path.isfile(full_path):
-                continue
-            extension = os.path.splitext(file_name)[1].lower()
-            if extension not in OUTPUT_IMAGE_EXTENSIONS:
-                continue
-            try:
-                stat = os.stat(full_path)
-            except OSError:
-                continue
-            relative_path = os.path.relpath(full_path, OUTPUT_DIR)
-            caption = f"{relative_path}  ({format_file_size(stat.st_size)})"
-            items.append((full_path, caption, stat.st_mtime))
-    items.sort(key=lambda item: (-item[2], item[1].lower()))
-    gallery_items = [(item[0], item[1]) for item in items]
-
-    video_items = []
-    for root, _, files in os.walk(OUTPUT_DIR):
-        for file_name in files:
-            full_path = os.path.join(root, file_name)
-            if os.path.islink(full_path) or not os.path.isfile(full_path):
-                continue
-            extension = os.path.splitext(file_name)[1].lower()
-            if extension not in OUTPUT_VIDEO_EXTENSIONS:
-                continue
-            try:
-                stat = os.stat(full_path)
-            except OSError:
-                continue
-            relative_path = os.path.relpath(full_path, OUTPUT_DIR)
-            video_items.append([
-                relative_path,
-                format_file_size(stat.st_size),
-                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
-                stat.st_mtime,
-            ])
-    video_items.sort(key=lambda row: (-row[3], row[0].lower()))
-    video_display = [row[:3] for row in video_items]
-
-    total = len(gallery_items) + len(video_display)
-    status = f"Изображений: **{len(gallery_items)}** · Видео: **{len(video_display)}** · Всего файлов: **{total}**"
-    return gallery_items, video_display, status
 
 
-def gallery_select_output(evt: gr.SelectData):
-    """Обработчик клика по элементу галереи — возвращает путь для скачивания."""
-    caption = evt.value.get("caption", "") if isinstance(evt.value, dict) else ""
-    if not caption:
-        return "", gr.Image(value=None, visible=False), "Файл не определён."
-    relative_path = caption.split("  (")[0].strip()
-    try:
-        target_path, _ = resolve_output_path(relative_path)
-        if not os.path.isfile(target_path):
-            return "", gr.Image(value=None, visible=False), "Файл не найден."
-        return (
-            relative_path,
-            gr.Image(value=target_path, visible=True),
-            f"Выбрано: `{relative_path}`",
-        )
-    except Exception as exc:
-        return "", gr.Image(value=None, visible=False), f"Ошибка: {exc}"
 
 
-def video_table_select_output(table_data, evt: gr.SelectData):
-    """Обработчик клика по строке таблицы видео."""
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    relative_path = table_cell_value(table_data, row_index)
-    if not relative_path:
-        return "", gr.Video(value=None, visible=False), "Файл не определён."
-    try:
-        target_path, _ = resolve_output_path(relative_path)
-        if not os.path.isfile(target_path):
-            return relative_path, gr.Video(value=None, visible=False), "Видео не найдено."
-        return (
-            relative_path,
-            gr.Video(value=target_path, visible=True),
-            f"Выбрано видео: `{relative_path}`",
-        )
-    except Exception as exc:
-        return "", gr.Video(value=None, visible=False), f"Ошибка: {exc}"
 
 
-def download_output_selected(relative_path):
-    try:
-        target_path, normalized = resolve_output_path(relative_path)
-        if not os.path.isfile(target_path):
-            return None, "Выбранный output-файл не найден."
 
-        def worker(progress):
-            download_path = prepare_single_file(target_path, progress)
-            return download_path, f"✅ Файл готов: {normalized}"
-
-        return start_archive_job(
-            "output_single", f"⏳ Подготавливаем {normalized} в фоне.", worker
-        )
-    except Exception as exc:
-        return None, f"Ошибка: {exc}"
 
 def normalize_uploaded_files(uploaded_files):
     if uploaded_files is None:
@@ -2302,7 +1891,22 @@ def get_batch_progress_html(snap=None):
     )
 
 
-def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_seeds, filename_prefix):
+def free_comfy_vram_from_panel():
+    local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
+    _, msg = batch_engine.free_comfy_vram(local_url)
+    return msg
+
+
+def fetch_latest_workflow_into_batch():
+    local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
+    try:
+        wf_data, prompt_id = batch_engine.fetch_latest_workflow(local_url)
+    except RuntimeError as exc:
+        return gr.update(), gr.update(), f"❌ {exc}"
+    return _load_batch_workflow_dict(wf_data, f"ComfyUI /history ({prompt_id[:8]})")
+
+
+def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_seeds, filename_prefix, repeats=1, auto_zip=False):
     node_id, input_key = batch_engine.parse_node_selection(node_selection)
     if not node_id or not input_key:
         return get_batch_progress_html(), "⚠️ Сначала загрузите API Workflow и выберите целевой узел промпта."
@@ -2312,6 +1916,32 @@ def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_s
     with _batch_workflow_lock:
         wf_copy = json.loads(json.dumps(_batch_loaded_workflow)) if _batch_loaded_workflow else {}
     local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
+
+    def _on_batch_complete(generated_files, _summary):
+        if not (auto_zip and generated_files):
+            return
+        entries = []
+        for full_path in generated_files:
+            if not os.path.isfile(full_path):
+                continue
+            try:
+                rel = os.path.relpath(full_path, OUTPUT_DIR)
+                stat = os.stat(full_path)
+                entries.append((full_path, rel, stat.st_size, stat.st_mtime))
+            except OSError:
+                continue
+        if not entries:
+            return
+
+        def worker(progress):
+            zip_path = make_download_path("comfyui_batch_output", suffix=".zip")
+            count, zip_size = panel_utils.create_filtered_zip(
+                entries, zip_path, STORED_ZIP_EXTENSIONS, progress_cb=progress
+            )
+            return zip_path, f"✅ Авто-ZIP батча готов: **{count}** файлов ({format_file_size(zip_size)})."
+
+        start_archive_job("output", f"⏳ Авто-ZIP батча ({len(entries)} файлов)...", worker)
+
     ok, message = batch_runner.start(
         server_url=local_url,
         workflow_data=wf_copy,
@@ -2322,6 +1952,8 @@ def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_s
         randomize_seeds=randomize_seeds,
         filename_prefix=filename_prefix,
         output_dir=OUTPUT_DIR,
+        repeats=int(repeats or 1),
+        on_complete=_on_batch_complete if auto_zip else None,
     )
     prefix = "🚀 " if ok else "❌ "
     return get_batch_progress_html(), prefix + message
@@ -3222,7 +2854,9 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                     
                     with gr.Row():
                         btn_install = gr.Button("🚀 Установить ComfyUI с нуля", variant="secondary")
+                        btn_free_vram = gr.Button("⚡ Освободить VRAM", variant="secondary")
                         btn_refresh = gr.Button("🔄 Обновить статус")
+                    vram_status_md = gr.Markdown("")
                     
                 with gr.Column(scale=2):
                     gr.Markdown("### 📈 Ресурсы системы")
@@ -3684,6 +3318,10 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                             scale=4,
                         )
                         btn_batch_refresh_wf = gr.Button("🔄", scale=1)
+                    btn_batch_fetch_latest = gr.Button(
+                        "📥 Взять последний workflow из ComfyUI (/history)",
+                        variant="secondary",
+                    )
                     batch_wf_upload = gr.File(
                         label="Или загрузить свой API Workflow (.json)",
                         file_types=[".json"],
@@ -3708,6 +3346,17 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                         batch_random_seed = gr.Checkbox(
                             label="Случайный seed для каждого промпта",
                             value=True,
+                        )
+                    with gr.Row():
+                        batch_repeats = gr.Slider(
+                            minimum=1, maximum=10, value=1, step=1,
+                            label="Повторов на каждый промпт",
+                            scale=2,
+                        )
+                        batch_auto_zip = gr.Checkbox(
+                            label="Авто-ZIP по завершении (доступен во вкладке Output)",
+                            value=False,
+                            scale=2,
                         )
                     batch_prompts_file = gr.File(
                         label="Загрузить промпты из .txt (по одному на строку)",
@@ -3835,6 +3484,10 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
         refresh_batch_workflows,
         outputs=[batch_wf_dropdown, batch_node_dropdown, batch_prefix_input, batch_wf_status],
     )
+    btn_batch_fetch_latest.click(
+        fetch_latest_workflow_into_batch,
+        outputs=[batch_node_dropdown, batch_prefix_input, batch_wf_status],
+    )
     batch_wf_dropdown.change(
         load_batch_workflow_from_path,
         inputs=[batch_wf_dropdown],
@@ -3858,6 +3511,8 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
             batch_sequential,
             batch_random_seed,
             batch_prefix_input,
+            batch_repeats,
+            batch_auto_zip,
         ],
         outputs=[batch_progress_html, batch_action_status],
     )
@@ -3892,6 +3547,7 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
     btn_restart.click(restart_comfy, inputs=[comfy_args], outputs=[status_indicator])
     btn_stop.click(stop_comfy, outputs=[status_indicator])
     btn_install.click(run_installation, outputs=[status_indicator])
+    btn_free_vram.click(free_comfy_vram_from_panel, outputs=[vram_status_md])
 
     # Output gallery (фильтры, PNG-метаданные, 1-клик скачивание, удаление, умный ZIP)
     btn_output_refresh.click(

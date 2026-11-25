@@ -313,6 +313,55 @@ def _http_json(url, payload=None, timeout=15):
         return response.status, json.loads(body) if body.strip() else {}
 
 
+def fetch_latest_workflow(server_url, timeout=10):
+    """Fetch the most recent executed API workflow dict from ComfyUI /history."""
+    clean_url = clean_server_url(server_url)
+    if not clean_url:
+        raise RuntimeError("Не указан URL сервера ComfyUI.")
+    try:
+        _, history = _http_json(f"{clean_url}/history?max_items=20", timeout=timeout)
+    except (HTTPError, URLError, OSError, ValueError) as exc:
+        raise RuntimeError(f"Не удалось подключиться к ComfyUI ({clean_url}): {exc}") from exc
+    if not isinstance(history, dict) or not history:
+        raise RuntimeError("История ComfyUI пуста. Сначала выполните хотя бы 1 генерацию в ComfyUI.")
+
+    best_pid = None
+    best_wf = None
+    best_num = -1
+    for pid, entry in history.items():
+        if not isinstance(entry, dict):
+            continue
+        prompt_tuple = entry.get("prompt")
+        if not (isinstance(prompt_tuple, list) and len(prompt_tuple) >= 3 and isinstance(prompt_tuple[2], dict)):
+            continue
+        order_num = prompt_tuple[0] if isinstance(prompt_tuple[0], (int, float)) else 0
+        if order_num >= best_num:
+            best_num = order_num
+            best_pid = str(pid)
+            best_wf = prompt_tuple[2]
+    if not best_wf:
+        raise RuntimeError("В истории ComfyUI не найден валидный API workflow.")
+    return best_wf, best_pid
+
+
+def free_comfy_vram(server_url, timeout=10):
+    """Ask ComfyUI to unload models and free GPU/RAM caches via POST /free."""
+    clean_url = clean_server_url(server_url)
+    if not clean_url:
+        return False, "Не указан URL сервера ComfyUI."
+    try:
+        status, _ = _http_json(
+            f"{clean_url}/free",
+            payload={"unload_models": True, "free_memory": True},
+            timeout=timeout,
+        )
+        if status == 200:
+            return True, "⚡ Модели выгружены, VRAM и кэш ComfyUI очищены."
+        return False, f"ComfyUI вернул HTTP {status}."
+    except (HTTPError, URLError, OSError, ValueError) as exc:
+        return False, f"❌ Не удалось очистить VRAM (ComfyUI запущен?): {exc}"
+
+
 def _extract_output_files(history_entry, output_dir=None):
     """Extract generated image/media file paths from a ComfyUI /history entry."""
     found = []
@@ -365,6 +414,7 @@ class BatchRunner:
             "finished_at": 0.0,
             "last_image": None,
             "last_prompt": "",
+            "generated_files": [],
             "summary": "Готов к запуску пакетной генерации.",
             "rows": [],
             "logs": deque(maxlen=500),
@@ -417,6 +467,8 @@ class BatchRunner:
         randomize_seeds=True,
         filename_prefix="",
         output_dir=None,
+        repeats=1,
+        on_complete=None,
     ):
         clean_url = clean_server_url(server_url)
         if not clean_url:
@@ -429,6 +481,11 @@ class BatchRunner:
         cleaned_prompts = [p.strip() for p in prompts if p and p.strip()]
         if not cleaned_prompts:
             return False, "Список промптов пуст."
+        rep_count = max(1, min(int(repeats or 1), 10))
+        expanded = []
+        for text in cleaned_prompts:
+            for rep_idx in range(1, rep_count + 1):
+                expanded.append((text, rep_idx, rep_count))
 
         with self._lock:
             if self._state["running"]:
@@ -437,18 +494,19 @@ class BatchRunner:
             self._state = self._empty_state()
             self._state.update({
                 "running": True,
-                "total": len(cleaned_prompts),
+                "total": len(expanded),
                 "started_at": time.time(),
-                "summary": f"Запуск пакетной генерации: 0/{len(cleaned_prompts)}...",
+                "summary": f"Запуск пакетной генерации: 0/{len(expanded)}...",
                 "server_url": clean_url,
                 "rows": [
                     [
                         idx + 1,
                         "⏳ В очереди",
-                        (text[:80] + "…") if len(text) > 80 else text,
+                        ((text[:74] + "…") if len(text) > 74 else text)
+                        + (f" [{r}/{rc}]" if rc > 1 else ""),
                         "",
                     ]
-                    for idx, text in enumerate(cleaned_prompts)
+                    for idx, (text, r, rc) in enumerate(expanded)
                 ],
             })
 
@@ -459,17 +517,18 @@ class BatchRunner:
                 copy.deepcopy(workflow_data),
                 node_id,
                 input_key,
-                cleaned_prompts,
+                [text for text, _, _ in expanded],
                 bool(sequential),
                 bool(randomize_seeds),
                 (filename_prefix or "").strip(),
                 output_dir,
+                on_complete,
             ),
             daemon=True,
         )
         self._thread = worker
         worker.start()
-        return True, f"Запущено {len(cleaned_prompts)} промптов."
+        return True, f"Запущено {len(expanded)} генераций ({len(cleaned_prompts)} промптов × {rep_count})."
 
     def stop(self, interrupt_server=False):
         with self._lock:
@@ -529,6 +588,7 @@ class BatchRunner:
         randomize_seeds,
         filename_prefix,
         output_dir,
+        on_complete=None,
     ):
         client_id = str(uuid.uuid4())
         prompt_url = f"{server_url}/prompt"
@@ -633,6 +693,9 @@ class BatchRunner:
                 with self._lock:
                     self._state["completed"] += 1
                     self._state["succeeded"] += 1
+                    for path in files:
+                        if os.path.isfile(path) and path not in self._state["generated_files"]:
+                            self._state["generated_files"].append(path)
                     if image_preview:
                         self._state["last_image"] = image_preview
                         self._state["last_prompt"] = prompt_text
@@ -647,4 +710,11 @@ class BatchRunner:
                     self._state["summary"] = f"⏹️ Остановлено: успешно {succ}/{total}, ошибок: {fail}"
                 else:
                     self._state["summary"] = f"✅ Завершено: успешно {succ}/{total}, ошибок: {fail}"
-            self._log(self._state["summary"])
+                gen_files = list(self._state["generated_files"])
+                final_summary = self._state["summary"]
+            self._log(final_summary)
+            if callable(on_complete):
+                try:
+                    on_complete(gen_files, final_summary)
+                except Exception as exc:
+                    self._log(f"Ошибка post-hook: {exc}")

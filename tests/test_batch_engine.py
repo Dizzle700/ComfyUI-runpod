@@ -216,6 +216,77 @@ class BatchEngineTests(unittest.TestCase):
         self.assertEqual(snap["failed"], engine.MAX_CONSECUTIVE_FAILURES)
         self.assertEqual(snap["succeeded"], 0)
 
+    def test_fetch_latest_workflow_and_free_vram(self):
+        history_payload = {
+            "old-pid": {"prompt": [1, "old-pid", {"1": {"class_type": "Old"}}]},
+            "new-pid": {"prompt": [5, "new-pid", SAMPLE_WORKFLOW]},
+        }
+
+        def fake_http(url, payload=None, timeout=10):
+            if "/history" in url:
+                return 200, history_payload
+            if url.endswith("/free"):
+                self.assertEqual(payload, {"unload_models": True, "free_memory": True})
+                return 200, {}
+            raise AssertionError(url)
+
+        with patch.object(engine, "_http_json", side_effect=fake_http):
+            wf, pid = engine.fetch_latest_workflow("http://127.0.0.1:8188")
+            self.assertEqual(pid, "new-pid")
+            self.assertEqual(wf, SAMPLE_WORKFLOW)
+
+            ok, msg = engine.free_comfy_vram("http://127.0.0.1:8188")
+            self.assertTrue(ok)
+            self.assertIn("VRAM", msg)
+
+    def test_runner_repeats_and_on_complete_callback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out_dir = Path(folder)
+            f1 = out_dir / "img1.png"
+            f1.write_bytes(b"png")
+            submitted = []
+            callback_result = {}
+
+            def fake_http(url, payload=None, timeout=15):
+                if url.endswith("/prompt"):
+                    submitted.append(payload["prompt"]["2"]["inputs"]["text"])
+                    return 200, {"prompt_id": f"pid-{len(submitted)}"}
+                if "/history/pid-" in url:
+                    pid = url.rsplit("/", 1)[-1]
+                    return 200, {
+                        pid: {
+                            "status": {"status_str": "success"},
+                            "outputs": {"5": {"images": [{"filename": "img1.png", "subfolder": "", "type": "output"}]}},
+                        }
+                    }
+                return 200, {"queue_running": [], "queue_pending": []}
+
+            def on_done(files, summary):
+                callback_result["files"] = files
+                callback_result["summary"] = summary
+
+            runner = engine.BatchRunner(poll_interval=0.01)
+            with patch.object(engine, "_http_json", side_effect=fake_http):
+                ok, _ = runner.start(
+                    "http://127.0.0.1:8188",
+                    SAMPLE_WORKFLOW,
+                    "2",
+                    "text",
+                    ["alpha", "beta"],
+                    sequential=True,
+                    repeats=2,
+                    output_dir=str(out_dir),
+                    on_complete=on_done,
+                )
+                self.assertTrue(ok)
+                deadline = time.time() + 5
+                while runner.is_running() and time.time() < deadline:
+                    time.sleep(0.02)
+
+            self.assertEqual(submitted, ["alpha", "alpha", "beta", "beta"])
+            self.assertEqual(callback_result.get("files"), [str(f1)])
+            self.assertIn("4/4", callback_result.get("summary", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

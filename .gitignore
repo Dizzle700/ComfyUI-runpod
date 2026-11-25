@@ -7,3 +7,5 @@ logs.txt
 !.env.secrets.example
 .comfy-control-downloads/
 .comfy-image-build/
+comfy_prompt_batcher/downloads/
+comfy_prompt_batcher/*.2py

@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Сборка, локальный запуск и перенос Docker-образа ComfyUI-runpod</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --accent-soft: rgba(249, 115, 22, 0.14);
+      --green: #22c55e;
+      --green-soft: rgba(34, 197, 94, 0.14);
+      --blue: #38bdf8;
+      --blue-soft: rgba(56, 189, 248, 0.12);
+      --code-bg: #0f172a;
+      --code-hover: #172554;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 32px 18px 80px;
+      background: radial-gradient(circle at top, #172033 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.65;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+
+    header {
+      background: linear-gradient(135deg, rgba(249, 115, 22, 0.14), rgba(56, 189, 248, 0.08));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 30px;
+      margin-bottom: 28px;
+    }
+
+    header h1 {
+      margin: 0 0 10px;
+      font-size: 1.85rem;
+      line-height: 1.25;
+      color: #f8fafc;
+    }
+
+    header p {
+      margin: 0;
+      color: var(--muted);
+    }
+
+    .hint-bar {
+      margin-top: 16px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--blue-soft);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+      font-size: 0.88rem;
+    }
+
+    section {
+      background: rgba(17, 24, 39, 0.88);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 26px 28px;
+      margin-bottom: 24px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 1.38rem;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    h3 {
+      margin: 20px 0 8px;
+      font-size: 1.06rem;
+      color: #cbd5e1;
+    }
+
+    p { margin: 0 0 12px; }
+
+    ul, ol {
+      margin: 0 0 14px;
+      padding-left: 22px;
+    }
+
+    li { margin-bottom: 6px; }
+
+    .badge {
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+
+    .badge-recommended {
+      background: var(--green-soft);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.4);
+    }
+
+    .badge-alt {
+      background: var(--accent-soft);
+      color: #fdba74;
+      border: 1px solid rgba(249, 115, 22, 0.4);
+    }
+
+    .callout {
+      padding: 14px 16px;
+      border-radius: 10px;
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      color: #ffedd5;
+      margin: 14px 0;
+      font-size: 0.94rem;
+    }
+
+    .callout-tip {
+      border-left-color: var(--green);
+      background: var(--green-soft);
+      color: #dcfce7;
+    }
+
+    code, pre {
+      font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      cursor: pointer;
+      transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.08s ease;
+    }
+
+    code {
+      background: var(--code-bg);
+      color: #7dd3fc;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      font-size: 0.9em;
+      word-break: break-word;
+    }
+
+    code:hover {
+      background: var(--code-hover);
+      border-color: var(--blue);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    }
+
+    pre {
+      background: var(--code-bg);
+      color: #e2e8f0;
+      padding: 15px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-size: 0.88rem;
+      line-height: 1.55;
+      margin: 10px 0 16px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    pre:hover {
+      background: #13203d;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.2);
+    }
+
+    pre:active, code:active {
+      transform: scale(0.995);
+    }
+
+    .copied-flash {
+      border-color: var(--green) !important;
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.28) !important;
+    }
+
+    #copy-toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: #16a34a;
+      color: #ffffff;
+      padding: 11px 18px;
+      border-radius: 10px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4);
+      opacity: 0;
+      transform: translateY(12px);
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 9999;
+    }
+
+    #copy-toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 640px) {
+      body { padding: 18px 12px 64px; }
+      header, section { padding: 18px 16px; }
+      header h1 { font-size: 1.45rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Docker-образ ComfyUI-runpod: сборка, запуск и перенос</h1>
+      <p>Команды для сборки <code>v1.5.0</code>, запуска на локальном ПК (с GPU и без), а также переноса образа на другой компьютер.</p>
+      <div class="hint-bar">💡 Нажмите на любой блок кода или выделенное слово, чтобы скопировать в буфер обмена</div>
+    </header>
+
+    <section>
+      <h2>1. Сборка и публикация образа <code>v1.5.0</code></h2>
+      <p>Перейдите в корень репозитория и соберите образ под архитектуру RunPod (<code>linux/amd64</code>):</p>
+      <pre>cd /home/dizzle/Documents/Code_Runpod/ComfyUI-runpod
+
+docker build --platform=linux/amd64 \
+  --build-arg SOURCE_REVISION="$(git rev-parse --short HEAD 2>/dev/null || echo local)" \
+  -t dizzle550/comfyui-runpod:v1.5.0 .</pre>
+
+      <h3>Отправка в Docker Hub</h3>
+      <pre>docker push dizzle550/comfyui-runpod:v1.5.0</pre>
+
+      <div class="callout callout-tip">
+        <strong>Про кэш и PyPI-зеркало:</strong> если предыдущая версия уже собиралась на этом ПК, тяжёлый слой с ComfyUI и <code>pip install</code> берётся из кэша за 10–15 секунд. Чтобы использовать PyPI mirror при полной пересборке, в <code>Dockerfile</code> перед <code>RUN bash /opt/image-build.sh</code> добавляются <code>ARG PIP_INDEX_URL=""</code> и <code>ENV PIP_INDEX_URL=${PIP_INDEX_URL}</code>, после чего передаётся <code>--build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple</code>.
+      </div>
+    </section>
+
+    <section>
+      <h2>2. Где хранится собранный образ</h2>
+      <p>Собранный образ хранится не в папке проекта, а <strong>внутри виртуального диска Docker Desktop</strong> в виде слоёв:</p>
+      <ul>
+        <li>Путь хранилища на Linux (Docker Desktop): <code>~/.docker/desktop/vms/</code></li>
+        <li>Проверить список локальных образов и их размер:</li>
+      </ul>
+      <pre>docker images dizzle550/comfyui-runpod</pre>
+    </section>
+
+    <section>
+      <h2>3. Локальный запуск контейнера</h2>
+
+      <h3>С видеокартой NVIDIA <span class="badge badge-recommended">С GPU</span></h3>
+      <p>Требуется установленный <code>nvidia-container-toolkit</code>:</p>
+      <pre>docker run --rm -it --gpus all \
+  -p 7860:7860 -p 8188:8188 \
+  -v comfy-local-data:/workspace \
+  -e PANEL_USER=admin -e PANEL_PASS=admin123 \
+  -e RUNPOD_BASE_SERVICES=0 \
+  dizzle550/comfyui-runpod:v1.5.0</pre>
+
+      <h3>Без GPU (CPU-режим для проверки панели) <span class="badge badge-alt">CPU</span></h3>
+      <pre>docker run --rm -it \
+  -p 7860:7860 -p 8188:8188 \
+  -v comfy-local-data:/workspace \
+  -e PANEL_USER=admin -e PANEL_PASS=admin123 \
+  -e RUNPOD_BASE_SERVICES=0 \
+  -e 'COMFY_ARGS=--cpu --listen 0.0.0.0 --port 8188' \
+  dizzle550/comfyui-runpod:v1.5.0</pre>
+
+      <ul>
+        <li>Панель управления: <code>http://127.0.0.1:7860</code> (логин <code>admin</code>, пароль <code>admin123</code>)</li>
+        <li>Интерфейс ComfyUI: <code>http://127.0.0.1:8188</code></li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>4. Перенос образа на другой компьютер</h2>
+
+      <h3>Способ А: через Docker Hub <span class="badge badge-recommended">Рекомендуемый</span></h3>
+      <p>На текущем ПК (отправляет только изменившиеся слои):</p>
+      <pre>docker push dizzle550/comfyui-runpod:v1.5.0</pre>
+      <p>На другом ПК:</p>
+      <pre>docker pull dizzle550/comfyui-runpod:v1.5.0</pre>
+
+      <h3>Способ Б: файлом (флешка / локальная сеть)</h3>
+      <p>Экспорт образа в сжатый архив (~15–20 ГБ) на текущем ПК:</p>
+      <pre>docker save dizzle550/comfyui-runpod:v1.5.0 | gzip > comfyui-runpod-v1.5.0.tar.gz</pre>
+      <p>Импорт на другом ПК:</p>
+      <pre>docker load -i comfyui-runpod-v1.5.0.tar.gz</pre>
+
+      <div class="callout">
+        <strong>Переносить образ или собирать заново?</strong><br>
+        Лучше переносить <strong>готовый образ</strong>: не придётся повторно скачивать 30+ ГБ базового образа и пакетов <code>pip</code>, не будет риска обрыва <code>git fetch</code> на GitHub, и версии библиотек будут на 100% идентичны. Собирать заново имеет смысл только под другую архитектуру (например, Apple Silicon), но для NVIDIA/RunPod всегда нужна <code>linux/amd64</code>.
+      </div>
+    </section>
+  </div>
+
+  <div id="copy-toast">✓ Скопировано в буфер обмена!</div>
+
+  <script>
+    (function () {
+      const toast = document.getElementById("copy-toast");
+      let timer = null;
+
+      function showToast() {
+        toast.classList.add("show");
+        clearTimeout(timer);
+        timer = setTimeout(() => toast.classList.remove("show"), 1800);
+      }
+
+      async function copyText(text, el) {
+        const cleaned = text.trim();
+        if (!cleaned) return;
+        try {
+          await navigator.clipboard.writeText(cleaned);
+        } catch (_) {
+          const area = document.createElement("textarea");
+          area.value = cleaned;
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          document.execCommand("copy");
+          document.body.removeChild(area);
+        }
+        el.classList.add("copied-flash");
+        setTimeout(() => el.classList.remove("copied-flash"), 450);
+        showToast();
+      }
+
+      document.querySelectorAll("pre, code").forEach((el) => {
+        el.setAttribute("title", "Нажмите, чтобы скопировать");
+        el.addEventListener("click", (event) => {
+          event.stopPropagation();
+          copyText(el.innerText, el);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
