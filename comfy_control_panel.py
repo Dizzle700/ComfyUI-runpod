@@ -2597,23 +2597,31 @@ def select_template_row(table_data, evt: gr.SelectData):
     row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
     key = table_cell_value(table_data, row_index, 0)
     if not key:
-        return "", "Выберите шаблон в таблице.", []
+        return "", "Выберите шаблон в таблице.", [], gr.update(choices=[], value=[])
     catalog = _get_template_catalog()
     entry = catalog.get(key)
     if not entry:
-        return "", f"Шаблон `{key}` не найден.", []
+        return "", f"Шаблон `{key}` не найден.", [], gr.update(choices=[], value=[])
 
     models = template_browser.resolve_template_models(entry)
     annotated, present_count = template_browser.check_models_presence(models, COMFY_DIR)
     model_rows = [
         [
-            "🟢 Есть" if m["present"] else "⬜ Скачать",
+            "🟢 Есть" if m["present"] else "⬇️ Не скачана",
             m["directory"],
             m["name"],
             m["url"],
         ]
         for m in annotated
     ]
+    cb_choices = [
+        (
+            f"{'🟢 Есть' if m['present'] else '⬇️ Скачать'}: models/{m['directory']}/{m['name']}",
+            f"{m['directory']}/{m['name']}",
+        )
+        for m in annotated
+    ]
+    cb_default = [f"{m['directory']}/{m['name']}" for m in annotated if not m["present"]]
 
     tags_str = ", ".join(entry.get("tags") or []) or "—"
     date_str = entry.get("date") or "—"
@@ -2632,13 +2640,13 @@ def select_template_row(table_data, evt: gr.SelectData):
     ]
     if entry.get("description"):
         detail_lines.append(f"> {entry['description']}")
-    return key, "\n\n".join(detail_lines), model_rows
+    return key, "\n\n".join(detail_lines), model_rows, gr.update(choices=cb_choices, value=cb_default)
 
 
 def _run_template_models_download(missing_models, parallel_count):
     import concurrent.futures
 
-    env = build_downloader_env()
+    env, hf_token, civitai_token = build_downloader_env()
     total = len(missing_models)
     workers = max(1, min(int(parallel_count), 4, total))
     set_download_progress(
@@ -2647,6 +2655,8 @@ def _run_template_models_download(missing_models, parallel_count):
         last_line=f"Загрузка моделей шаблона ({total} шт., потоков: {workers})...",
     )
     add_download_log(f"\n=== Загрузка моделей шаблона: {total} файлов (потоков: {workers}) ===")
+    add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
+    add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
 
     def _dl_one(idx, model):
         if download_cancelled:
@@ -2659,7 +2669,7 @@ def _run_template_models_download(missing_models, parallel_count):
             "--yes",
         ]
         add_download_log(f"[{idx}/{total}] models/{model['directory']}/{model['name']}")
-        rc = stream_download_process(cmd, env, log_prefix=f"[{idx}/{total}] ")
+        rc = stream_download_process(cmd, dict(env), log_prefix=f"[{idx}/{total}] ")
         with _dl_progress_lock:
             if rc == 0:
                 _dl_progress["completed"] += 1
@@ -2678,7 +2688,7 @@ def _run_template_models_download(missing_models, parallel_count):
         download_job_lock.release()
 
 
-def download_selected_template_models(selected_key, parallel_count):
+def download_selected_template_models(selected_key, selected_model_keys, parallel_count):
     if not selected_key:
         return "⚠️ Сначала выберите шаблон в таблице."
     catalog = _get_template_catalog()
@@ -2688,10 +2698,16 @@ def download_selected_template_models(selected_key, parallel_count):
     models = template_browser.resolve_template_models(entry)
     if not models:
         return "ℹ️ У этого шаблона нет моделей со ссылками для скачивания."
+    selected_set = set(selected_model_keys or [])
+    if not selected_set:
+        return "⚠️ Отметьте хотя бы одну модель в чекбоксах ниже таблицы."
     annotated, _ = template_browser.check_models_presence(models, COMFY_DIR)
-    missing = [m for m in annotated if not m["present"]]
-    if not missing:
-        return "🟢 Все модели этого шаблона уже скачаны на диск!"
+    to_download = [
+        m for m in annotated
+        if f"{m['directory']}/{m['name']}" in selected_set and not m["present"]
+    ]
+    if not to_download:
+        return "🟢 Все отмеченные модели этого шаблона уже скачаны на диск!"
     if not os.path.exists(DOWNLOADER_SCRIPT):
         return f"❌ Не найден загрузчик `{DOWNLOADER_SCRIPT}`."
     if not download_job_lock.acquire(blocking=False):
@@ -2701,10 +2717,10 @@ def download_selected_template_models(selected_key, parallel_count):
     download_cancelled = False
     threading.Thread(
         target=_run_template_models_download,
-        args=(missing, parallel_count),
+        args=(to_download, parallel_count),
         daemon=True,
     ).start()
-    return f"🚀 Запущена загрузка **{len(missing)}** недостающих моделей для «{entry['title']}» (потоков: {int(parallel_count)})."
+    return f"🚀 Запущена загрузка **{len(to_download)}** моделей для «{entry['title']}» (потоков: {int(parallel_count)})."
 
 
 def save_selected_template_workflow(selected_key):
@@ -3077,13 +3093,18 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
                 interactive=False,
                 type="array",
             )
+            tpl_models_selector = gr.CheckboxGroup(
+                label="Отметьте модели для скачивания (по умолчанию выбраны все отсутствующие)",
+                choices=[],
+                value=[],
+            )
             with gr.Row():
                 tpl_parallel_slider = gr.Slider(
                     minimum=1, maximum=4, value=2, step=1,
                     label="Потоков загрузки",
                     scale=2,
                 )
-                btn_tpl_download = gr.Button("⬇️ Скачать недостающие модели", variant="primary", scale=2)
+                btn_tpl_download = gr.Button("⬇️ Скачать отмеченные модели", variant="primary", scale=2)
                 btn_tpl_cancel = gr.Button("⏹️ Отменить", variant="stop", scale=1)
                 btn_tpl_save_wf = gr.Button("📄 Сохранить workflow в ComfyUI", variant="secondary", scale=2)
             tpl_action_status = gr.Markdown("")
@@ -3466,11 +3487,11 @@ with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(pri
     tpl_table.select(
         select_template_row,
         inputs=[tpl_table],
-        outputs=[tpl_selected_key, tpl_detail_md, tpl_models_table],
+        outputs=[tpl_selected_key, tpl_detail_md, tpl_models_table, tpl_models_selector],
     )
     btn_tpl_download.click(
         download_selected_template_models,
-        inputs=[tpl_selected_key, tpl_parallel_slider],
+        inputs=[tpl_selected_key, tpl_models_selector, tpl_parallel_slider],
         outputs=[tpl_action_status],
     )
     btn_tpl_cancel.click(cancel_download, outputs=[tpl_action_status])

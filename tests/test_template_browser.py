@@ -117,6 +117,25 @@ class TemplateBrowserTests(unittest.TestCase):
         self.assertGreater(len(qwen_hits), 0)
         self.assertTrue(all(item["has_api_json"] for item in qwen_hits))
 
+    def test_template_models_download_passes_env_dict_not_tuple(self):
+        import ast
+
+        source = (ROOT / "comfy_control_panel.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                if (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "build_downloader_env"
+                ):
+                    self.assertEqual(len(node.targets), 1)
+                    self.assertIsInstance(
+                        node.targets[0],
+                        ast.Tuple,
+                        "build_downloader_env() returns a 3-tuple (env, hf_token, civitai_token) and must be unpacked",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
