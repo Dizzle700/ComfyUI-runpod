@@ -113,6 +113,12 @@ class WebPanelApiTests(unittest.TestCase):
         out = self.client.get("/api/output")
         self.assertEqual(out.status_code, 200)
         self.assertEqual(out.json()["total_images"], 1)
+        self.assertEqual(out.json()["signature"], ov.json()["output"]["signature"])
+
+        (self.output_dir / "render_002.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        ov2 = self.client.get("/api/overview")
+        self.assertEqual(ov2.json()["output"]["count"], 2)
+        self.assertNotEqual(ov2.json()["output"]["signature"], ov.json()["output"]["signature"])
 
         ws = self.client.get("/api/workspace/list")
         self.assertEqual(ws.status_code, 200)
@@ -160,6 +166,35 @@ class WebPanelApiTests(unittest.TestCase):
 
         hfx = utils.parse_download_progress_line("hf-xet: получен файл размером 1048576 байт")
         self.assertEqual(hfx["percent"], 100.0)
+
+    def test_batch_load_json_returns_resolution_config(self):
+        self.client.post("/api/auth/login", json={"username": "admin", "password": "secret123"})
+
+        wf_mp = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "portrait"}},
+            "49": {
+                "class_type": "ResolutionSelector",
+                "inputs": {"aspect_ratio": "16:9 (Widescreen)", "megapixels": 1.5, "multiple": 8},
+            },
+            "5": {"class_type": "EmptyLatentImage", "inputs": {"width": ["49", 0], "height": ["49", 1], "batch_size": 1}},
+        }
+        resp_mp = self.client.post("/api/batch/load-json", json={"name": "krea.json", "data": wf_mp})
+        self.assertEqual(resp_mp.status_code, 200)
+        res_mp = resp_mp.json()["resolution"]
+        self.assertTrue(res_mp["supported"])
+        self.assertEqual(res_mp["mode"], "megapixels")
+        self.assertEqual(res_mp["aspect_ratio"], "16:9")
+
+        wf_px = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "landscape"}},
+            "2": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 1328, "height": 1328, "batch_size": 1}},
+        }
+        resp_px = self.client.post("/api/batch/load-json", json={"name": "sd3.json", "data": wf_px})
+        self.assertEqual(resp_px.status_code, 200)
+        res_px = resp_px.json()["resolution"]
+        self.assertTrue(res_px["supported"])
+        self.assertEqual(res_px["mode"], "pixels")
+        self.assertEqual(res_px["width"], 1328)
 
 
 if __name__ == "__main__":

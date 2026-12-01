@@ -1297,6 +1297,31 @@ def make_zip_from_folder(folder_path, progress):
 OUTPUT_IMAGE_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 OUTPUT_VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 OUTPUT_AUDIO_EXTENSIONS = {".flac", ".m4a", ".mp3", ".ogg", ".wav"}
+OUTPUT_MEDIA_EXTENSIONS = OUTPUT_IMAGE_EXTENSIONS | OUTPUT_VIDEO_EXTENSIONS
+
+
+def _get_output_signature():
+    if not os.path.isdir(OUTPUT_DIR):
+        return {"count": 0, "latest_mtime": 0.0, "signature": "0:0.0"}
+    count = 0
+    max_mtime = 0.0
+    for root, dirs, files in os.walk(OUTPUT_DIR):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in OUTPUT_MEDIA_EXTENSIONS:
+                continue
+            try:
+                mt = os.stat(os.path.join(root, fname)).st_mtime
+            except OSError:
+                continue
+            count += 1
+            if mt > max_mtime:
+                max_mtime = mt
+    mt_rounded = round(max_mtime, 3)
+    return {"count": count, "latest_mtime": mt_rounded, "signature": f"{count}:{mt_rounded}"}
 
 
 def resolve_output_path(relative_path):
@@ -1565,6 +1590,7 @@ def _load_batch_workflow_dict(wf_data, source_label):
         "prefix": suggested_prefix,
         "model_name": model_name,
         "node_count": len(wf_data),
+        "resolution": batch_engine.detect_resolution_config(wf_data),
         "status": (
             f"Загружен {source_label} ({len(wf_data)} узлов, найдено текстовых полей: {len(nodes)})"
             if nodes else f"Загружен {source_label}, но текстовые поля промпта не найдены."
@@ -1760,6 +1786,7 @@ def api_overview(_user: str = Depends(verify_panel_auth)):
             "summary": snap["summary"],
         },
         "downloads": dl,
+        "output": _get_output_signature(),
         "secrets": get_secret_flags(),
     }
 
@@ -2090,6 +2117,7 @@ async def api_batch_start(request: Request, _user: str = Depends(verify_panel_au
     sequential = bool(body.get("sequential", True))
     randomize_seeds = bool(body.get("randomize_seeds", True))
     filename_prefix = str(body.get("filename_prefix", ""))
+    resolution_override = body.get("resolution_override")
     local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
 
     def _on_batch_complete(generated_files, _summary):
@@ -2129,6 +2157,7 @@ async def api_batch_start(request: Request, _user: str = Depends(verify_panel_au
         output_dir=OUTPUT_DIR,
         repeats=repeats,
         on_complete=_on_batch_complete if auto_zip else None,
+        resolution_override=resolution_override if isinstance(resolution_override, dict) else None,
     )
     return {"ok": ok, "message": msg}
 
@@ -2145,14 +2174,17 @@ def api_batch_status(_user: str = Depends(verify_panel_auth)):
     snap = batch_runner.snapshot()
     last_img = snap.get("last_image")
     last_url = None
+    last_rel = None
     if last_img and os.path.isfile(last_img):
         try:
             rel = os.path.relpath(last_img, OUTPUT_DIR)
             if not rel.startswith(".."):
+                last_rel = rel
                 last_url = f"/api/output/file?path={quote(rel, safe='/')}"
         except ValueError:
             pass
     snap["last_image_url"] = last_url
+    snap["last_image_rel"] = last_rel
     snap["elapsed"] = (
         format_elapsed_time((snap["finished_at"] or time.time()) - snap["started_at"])
         if snap["started_at"] else ""
@@ -2196,12 +2228,19 @@ def api_output_list(q: str = "", limit: int = 50, kind: str = "all", _user: str 
     if limit and limit > 0:
         items = items[:int(limit)]
     total_size = sum(i["size_bytes"] for i in items)
+    max_mtime = max(
+        [entry[3] for entry in images] + [entry[3] for entry in videos],
+        default=0.0,
+    )
+    mt_rounded = round(max_mtime, 3)
+    total_media = len(images) + len(videos)
     return {
         "items": items,
         "total_images": len(images),
         "total_videos": len(videos),
         "shown": len(items),
         "total_size_str": format_file_size(total_size),
+        "signature": f"{total_media}:{mt_rounded}",
     }
 
 

@@ -22,6 +22,7 @@ function controlPanel() {
       system: { cpu_percent: 0, ram: { percent: 0, used_gb: 0, total_gb: 0 }, disk: { path: '/workspace', free_gb: 0, total_gb: 0, used_percent: 0 }, gpu: { available: false } },
       batch: { running: false, completed: 0, total: 0, summary: '' },
       downloads: { active: false, completed: 0, total: 0 },
+      output: { count: 0, latest_mtime: 0, signature: '' },
       secrets: {},
     },
     comfyArgs: '',
@@ -61,7 +62,20 @@ function controlPanel() {
       repeats: 1,
       autoZip: false,
       dragOver: false,
-      state: { running: false, total: 0, completed: 0, succeeded: 0, failed: 0, summary: 'Готов к запуску.', rows: [], logs: '', last_image_url: null, last_prompt: '', elapsed: '' },
+      resolution: {
+        supported: false,
+        override: false,
+        detectedMode: null,
+        detectedLabel: '',
+        warning: null,
+        multiple: 16,
+        inputMode: 'megapixels',
+        aspectRatio: '16:9',
+        megapixels: 1.5,
+        width: 1664,
+        height: 944,
+      },
+      state: { running: false, total: 0, completed: 0, succeeded: 0, failed: 0, summary: 'Готов к запуску.', rows: [], logs: '', last_image_url: null, last_image_rel: null, last_prompt: '', elapsed: '' },
     },
 
     // Output
@@ -72,6 +86,12 @@ function controlPanel() {
       archive: { state: 'idle', ready: false, message: '', download_url: null },
       lightbox: null,
       lightboxMeta: null,
+      lightboxZoom: false,
+      lightboxHideInfo: false,
+      lightboxFullscreen: false,
+      autoRefresh: true,
+      lastSignature: '',
+      pendingNewCount: 0,
     },
 
     // Models & Cache
@@ -108,13 +128,31 @@ function controlPanel() {
     // Extensions
     nodes: { repoUrl: '', logs: '' },
 
+    aspectRatioOptions: ['1:1', '3:2', '2:3', '4:3', '3:4', '16:9', '9:16', '21:9'],
+
     async init() {
       await this.checkAuth();
+      document.addEventListener('fullscreenchange', () => {
+        this.output.lightboxFullscreen = !!document.fullscreenElement;
+      });
       window.addEventListener('keydown', (e) => {
         if (!this.output.lightbox) return;
-        if (e.key === 'Escape') this.output.lightbox = null;
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
+        if (e.key === 'Escape') {
+          if (this.output.lightboxFullscreen) {
+            if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+            this.output.lightboxFullscreen = false;
+          } else {
+            this.closeLightbox();
+          }
+          return;
+        }
+        if (inInput) return;
         if (e.key === 'ArrowRight') this.stepLightbox(1);
         if (e.key === 'ArrowLeft') this.stepLightbox(-1);
+        if (e.key === 'f' || e.key === 'F') this.toggleLightboxFullscreen();
+        if ((e.key === 'z' || e.key === 'Z') && this.output.lightbox.kind === 'image') this.toggleLightboxZoom();
       });
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden && this.authenticated) this.pollTick();
@@ -231,7 +269,19 @@ function controlPanel() {
         if (this.downloads.active || this.dlDrawerOpen) await this.loadDownloadsStatus();
         if (this.tab === 'overview') await this.loadComfyLogs();
         if (this.tab === 'batch' && (this.batch.state.running || this.batch.state.total > 0)) await this.loadBatchStatus();
-        if (this.tab === 'output' && this.output.archive.state === 'running') await this.loadArchiveStatus();
+        if (this.tab === 'output') {
+          const outMeta = this.overview.output || {};
+          const sig = outMeta.signature || '';
+          if (sig && this.output.lastSignature && sig !== this.output.lastSignature) {
+            if (this.output.autoRefresh && this.output.selected.length === 0) {
+              await this.loadOutput(true);
+            } else {
+              const currentTotal = (this.output.total_images || 0) + (this.output.total_videos || 0);
+              this.output.pendingNewCount = Math.max(1, (outMeta.count || 0) - currentTotal);
+            }
+          }
+          if (this.output.archive.state === 'running') await this.loadArchiveStatus();
+        }
         if (this.tab === 'workspace' && this.workspace.archive.state === 'running') await this.loadArchiveStatus();
         if (this.tab === 'extensions') await this.loadNodeLogs();
       } catch (_) {}
@@ -418,11 +468,121 @@ function controlPanel() {
       }
     },
 
+    _ratioPair(ar) {
+      const m = String(ar || '').match(/(\d+)\s*:\s*(\d+)/);
+      return m ? [Math.max(1, Number(m[1])), Math.max(1, Number(m[2]))] : [1, 1];
+    },
+
+    _computeDimsFromMp(mp, ar, multiple = 16) {
+      const mult = Math.max(1, Number(multiple || 16));
+      const total = Math.max(0.1, Number(mp || 1.0)) * 1024 * 1024;
+      const [rw, rh] = this._ratioPair(ar);
+      const w = Math.max(mult, Math.round(Math.sqrt(total * rw / rh) / mult) * mult);
+      const h = Math.max(mult, Math.round(Math.sqrt(total * rh / rw) / mult) * mult);
+      return [w, h];
+    },
+
     _applyBatchWorkflowMeta(res) {
       this.batch.nodes = res.nodes || [];
       this.batch.selectedNode = res.default_node || '';
       this.batch.prefix = res.prefix || '';
       this.batch.wfStatus = res.status || '';
+      const r = res.resolution || { supported: false };
+      if (r.supported) {
+        const mult = r.multiple || 16;
+        const mp = Number(r.megapixels || 1.0);
+        const ar = (r.aspect_ratio && r.aspect_ratio !== 'custom') ? r.aspect_ratio : '16:9';
+        const [cw, ch] = (r.width && r.height) ? [r.width, r.height] : this._computeDimsFromMp(mp, ar, mult);
+        this.batch.resolution = {
+          supported: true,
+          override: false,
+          detectedMode: r.mode,
+          detectedLabel: r.label || '',
+          warning: r.warning || null,
+          multiple: mult,
+          inputMode: (r.mode === 'megapixels' || r.mode === 'scale_megapixels') ? 'megapixels' : 'pixels',
+          aspectRatio: ar,
+          megapixels: Number(mp.toFixed(2)),
+          width: cw,
+          height: ch,
+        };
+      } else {
+        this.batch.resolution = {
+          supported: false,
+          override: false,
+          detectedMode: null,
+          detectedLabel: r.label || '',
+          warning: null,
+          multiple: 16,
+          inputMode: 'pixels',
+          aspectRatio: '16:9',
+          megapixels: 1.5,
+          width: 1664,
+          height: 944,
+        };
+      }
+    },
+
+    setBatchResMode(mode) {
+      this.batch.resolution.override = true;
+      this.batch.resolution.inputMode = mode;
+      if (mode === 'megapixels') {
+        const [w, h] = this._computeDimsFromMp(
+          this.batch.resolution.megapixels,
+          this.batch.resolution.aspectRatio,
+          this.batch.resolution.multiple,
+        );
+        this.batch.resolution.width = w;
+        this.batch.resolution.height = h;
+      }
+    },
+
+    setBatchAspectRatio(ar) {
+      this.batch.resolution.override = true;
+      this.batch.resolution.aspectRatio = ar;
+      const baseMp = this.batch.resolution.inputMode === 'pixels'
+        ? this.batchEffectiveMp()
+        : this.batch.resolution.megapixels;
+      const [w, h] = this._computeDimsFromMp(baseMp, ar, this.batch.resolution.multiple);
+      this.batch.resolution.width = w;
+      this.batch.resolution.height = h;
+      if (this.batch.resolution.inputMode === 'megapixels') {
+        this.batch.resolution.megapixels = Number(baseMp.toFixed(2));
+      }
+    },
+
+    setBatchMegapixels(mp) {
+      this.batch.resolution.override = true;
+      const cleanMp = Math.max(0.1, Math.min(16, Number(mp || 1.0)));
+      this.batch.resolution.megapixels = Number(cleanMp.toFixed(2));
+      const [w, h] = this._computeDimsFromMp(cleanMp, this.batch.resolution.aspectRatio, this.batch.resolution.multiple);
+      this.batch.resolution.width = w;
+      this.batch.resolution.height = h;
+    },
+
+    onBatchPixelInput() {
+      this.batch.resolution.override = true;
+      this.batch.resolution.inputMode = 'pixels';
+      this.batch.resolution.megapixels = this.batchEffectiveMp();
+    },
+
+    swapBatchDimensions() {
+      this.batch.resolution.override = true;
+      const w = this.batch.resolution.width;
+      const h = this.batch.resolution.height;
+      this.batch.resolution.width = h;
+      this.batch.resolution.height = w;
+      const swapMap = { '16:9': '9:16', '9:16': '16:9', '3:2': '2:3', '2:3': '3:2', '4:3': '3:4', '3:4': '4:3' };
+      if (swapMap[this.batch.resolution.aspectRatio]) {
+        this.batch.resolution.aspectRatio = swapMap[this.batch.resolution.aspectRatio];
+      }
+    },
+
+    batchEffectiveMp() {
+      const w = Number(this.batch.resolution.width || 0);
+      const h = Number(this.batch.resolution.height || 0);
+      if (w > 0 && h > 0) return Number(((w * h) / (1024 * 1024)).toFixed(2));
+      return Number(this.batch.resolution.megapixels || 0);
     },
 
     async loadBatchFromPath(path) {
@@ -474,18 +634,30 @@ function controlPanel() {
 
     async startBatch() {
       try {
+        const resCfg = this.batch.resolution;
+        const payload = {
+          node_selection: this.batch.selectedNode,
+          prompts_text: this.batch.promptsText,
+          sequential: this.batch.sequential,
+          randomize_seeds: this.batch.randomizeSeeds,
+          filename_prefix: this.batch.prefix,
+          repeats: Number(this.batch.repeats || 1),
+          auto_zip: this.batch.autoZip,
+        };
+        if (resCfg.supported && resCfg.override) {
+          payload.resolution_override = {
+            enabled: true,
+            input_mode: resCfg.inputMode,
+            aspect_ratio: resCfg.aspectRatio,
+            megapixels: Number(resCfg.megapixels || 1.0),
+            width: Number(resCfg.width || 1024),
+            height: Number(resCfg.height || 1024),
+          };
+        }
         const res = await this.api('/api/batch/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            node_selection: this.batch.selectedNode,
-            prompts_text: this.batch.promptsText,
-            sequential: this.batch.sequential,
-            randomize_seeds: this.batch.randomizeSeeds,
-            filename_prefix: this.batch.prefix,
-            repeats: Number(this.batch.repeats || 1),
-            auto_zip: this.batch.autoZip,
-          }),
+          body: JSON.stringify(payload),
         });
         this.showToast(res.message, !res.ok);
         await this.loadBatchStatus();
@@ -513,7 +685,7 @@ function controlPanel() {
     },
 
     // Output
-    async loadOutput() {
+    async loadOutput(silent = false) {
       try {
         const params = new URLSearchParams({
           q: this.output.q,
@@ -526,9 +698,15 @@ function controlPanel() {
         this.output.total_videos = data.total_videos;
         this.output.shown = data.shown;
         this.output.total_size_str = data.total_size_str;
-        await this.loadArchiveStatus();
+        this.output.lastSignature = data.signature || (this.overview.output && this.overview.output.signature) || '';
+        this.output.pendingNewCount = 0;
+        const visibleSet = new Set(data.items.map((i) => i.rel_path));
+        this.output.selected = this.output.selected.filter((p) => visibleSet.has(p));
+        if (!silent || this.output.archive.state === 'running') {
+          await this.loadArchiveStatus();
+        }
       } catch (e) {
-        this.showToast(e.message, true);
+        if (!silent) this.showToast(e.message, true);
       }
     },
 
@@ -541,9 +719,55 @@ function controlPanel() {
     async openLightbox(item) {
       this.output.lightbox = item;
       this.output.lightboxMeta = null;
+      this.output.lightboxZoom = false;
       try {
         this.output.lightboxMeta = await this.api(`/api/output/meta?path=${encodeURIComponent(item.rel_path)}`);
       } catch (_) {}
+    },
+
+    closeLightbox() {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      this.output.lightboxFullscreen = false;
+      this.output.lightboxZoom = false;
+      this.output.lightbox = null;
+    },
+
+    toggleLightboxZoom() {
+      if (!this.output.lightbox || this.output.lightbox.kind !== 'image') return;
+      this.output.lightboxZoom = !this.output.lightboxZoom;
+    },
+
+    async toggleLightboxFullscreen() {
+      const el = this.$refs.lightboxModal;
+      if (!el) return;
+      try {
+        if (!document.fullscreenElement && el.requestFullscreen) {
+          await el.requestFullscreen();
+          this.output.lightboxFullscreen = true;
+          return;
+        }
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+          this.output.lightboxFullscreen = false;
+          return;
+        }
+      } catch (_) {}
+      this.output.lightboxFullscreen = !this.output.lightboxFullscreen;
+    },
+
+    openBatchLastImageLightbox() {
+      const rel = this.batch.state.last_image_rel;
+      const url = this.batch.state.last_image_url;
+      if (!rel || !url) return;
+      this.openLightbox({
+        rel_path: rel,
+        name: rel.split('/').pop(),
+        kind: 'image',
+        size_str: '',
+        url,
+      });
     },
 
     stepLightbox(delta) {
@@ -565,7 +789,7 @@ function controlPanel() {
         this.showToast(`Удалено файлов: ${res.removed} (${res.freed_str})`);
         this.output.selected = this.output.selected.filter((p) => !paths.includes(p));
         if (this.output.lightbox && paths.includes(this.output.lightbox.rel_path)) {
-          this.output.lightbox = null;
+          this.closeLightbox();
         }
         await this.loadOutput();
       } catch (e) {

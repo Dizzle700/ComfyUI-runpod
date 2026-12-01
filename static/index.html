@@ -62,7 +62,8 @@
           </button>
           <button class="nav-item" :class="{ active: tab === 'output' }" @click="switchTab('output')">
             <span>Output</span>
-            <span class="nav-badge" x-show="output.total_images + output.total_videos" x-text="output.total_images + output.total_videos"></span>
+            <span class="nav-badge tabular" x-show="(overview.output?.count || (output.total_images + output.total_videos)) > 0"
+                  x-text="overview.output?.count || (output.total_images + output.total_videos)"></span>
           </button>
           <button class="nav-item" :class="{ active: tab === 'models' }" @click="switchTab('models')">
             <span>Модели и кэш</span>
@@ -323,6 +324,77 @@
                   </select>
                 </div>
 
+                <!-- Smart Resolution & Aspect Ratio -->
+                <div class="res-box" x-show="batch.resolution.supported">
+                  <div class="row" style="justify-content:space-between;margin-bottom:8px">
+                    <div style="min-width:0">
+                      <div style="font-size:12px;font-weight:600;color:var(--text)">Разрешение и соотношение сторон</div>
+                      <div class="mono" style="font-size:11px;color:var(--text-muted);word-break:break-all" x-text="batch.resolution.detectedLabel"></div>
+                    </div>
+                    <label class="row" style="gap:6px;font-size:12.5px;cursor:pointer;color:var(--gold)">
+                      <input type="checkbox" x-model="batch.resolution.override" style="accent-color:var(--gold)">
+                      Переопределить
+                    </label>
+                  </div>
+
+                  <div x-show="batch.resolution.override" x-transition>
+                    <div class="row" style="justify-content:space-between;margin-bottom:10px" x-show="batch.resolution.detectedMode !== 'scale_megapixels'">
+                      <div class="pill-group">
+                        <button type="button" class="pill" :class="{ active: batch.resolution.inputMode === 'megapixels' }"
+                                @click="setBatchResMode('megapixels')">Мегапиксели</button>
+                        <button type="button" class="pill" :class="{ active: batch.resolution.inputMode === 'pixels' }"
+                                @click="setBatchResMode('pixels')">Пиксели W×H</button>
+                      </div>
+                      <span class="badge badge-dim tabular" x-text="`кратно ${batch.resolution.multiple} px`"></span>
+                    </div>
+
+                    <div class="pill-group" style="margin-bottom:10px" x-show="batch.resolution.detectedMode !== 'scale_megapixels'">
+                      <template x-for="ar in aspectRatioOptions" :key="ar">
+                        <button type="button" class="pill" style="padding:4px 9px;font-size:11.5px"
+                                :class="{ active: batch.resolution.aspectRatio === ar }"
+                                @click="setBatchAspectRatio(ar)" x-text="ar"></button>
+                      </template>
+                    </div>
+
+                    <div x-show="batch.resolution.inputMode === 'megapixels' || batch.resolution.detectedMode === 'scale_megapixels'" style="margin-bottom:8px">
+                      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+                        <span style="font-size:12px;color:var(--text-dim)">Мегапиксели: <strong class="tabular" x-text="`${Number(batch.resolution.megapixels).toFixed(2)} MP`"></strong></span>
+                        <div class="row" style="gap:4px">
+                          <template x-for="mp in [1.0, 1.5, 2.0, 3.0, 4.0]" :key="mp">
+                            <button type="button" class="btn btn-sm" style="padding:3px 7px;font-size:11px"
+                                    @click="setBatchMegapixels(mp)" x-text="`${mp}`"></button>
+                          </template>
+                        </div>
+                      </div>
+                      <input type="range" min="0.5" max="8.0" step="0.1" x-model="batch.resolution.megapixels"
+                             @input="setBatchMegapixels($event.target.value)" style="width:100%;accent-color:var(--gold)">
+                    </div>
+
+                    <div x-show="batch.resolution.inputMode === 'pixels' && batch.resolution.detectedMode !== 'scale_megapixels'" style="margin-bottom:8px">
+                      <div class="row" style="gap:8px;margin-bottom:6px">
+                        <input type="number" class="input tabular" style="flex:1" :step="batch.resolution.multiple" min="256" max="8192"
+                               x-model.number="batch.resolution.width" @input="onBatchPixelInput()" placeholder="Ширина">
+                        <button type="button" class="btn btn-sm" @click="swapBatchDimensions()" title="Поменять ширину и высоту местами">⇄</button>
+                        <input type="number" class="input tabular" style="flex:1" :step="batch.resolution.multiple" min="256" max="8192"
+                               x-model.number="batch.resolution.height" @input="onBatchPixelInput()" placeholder="Высота">
+                      </div>
+                      <div class="row" style="gap:5px">
+                        <button type="button" class="btn btn-sm" @click="batch.resolution.width=1024; batch.resolution.height=1024; onBatchPixelInput()">1024×1024</button>
+                        <button type="button" class="btn btn-sm" @click="batch.resolution.width=1344; batch.resolution.height=768; onBatchPixelInput()">1344×768</button>
+                        <button type="button" class="btn btn-sm" @click="batch.resolution.width=1920; batch.resolution.height=1088; onBatchPixelInput()">1920×1088</button>
+                        <button type="button" class="btn btn-sm" @click="batch.resolution.width=768; batch.resolution.height=1344; onBatchPixelInput()">768×1344</button>
+                      </div>
+                    </div>
+
+                    <div class="stat-sub tabular" x-show="batch.resolution.detectedMode !== 'scale_megapixels'"
+                         x-text="`Итого: ${batch.resolution.width} × ${batch.resolution.height} px · ${batchEffectiveMp().toFixed(2)} MP`"></div>
+                    <div class="warn-banner" x-show="batch.resolution.warning" x-text="batch.resolution.warning"></div>
+                    <div class="warn-banner" x-show="batchEffectiveMp() > 2.5">
+                      Выше ~2.5 MP за один проход диффузионные модели часто дублируют объекты на широких кадрах. Лучше 1.5–2.0 MP + апскейл.
+                    </div>
+                  </div>
+                </div>
+
                 <div class="grid-2">
                   <div class="field">
                     <label>Префикс имени файла</label>
@@ -378,7 +450,14 @@
 
                 <template x-if="batch.state.last_image_url">
                   <div>
-                    <img :src="batch.state.last_image_url" style="width:100%;max-height:300px;object-fit:contain;border-radius:10px;background:#050507">
+                    <div style="position:relative;cursor:pointer" @click="openBatchLastImageLightbox()">
+                      <img :src="batch.state.last_image_url" style="width:100%;max-height:300px;object-fit:contain;border-radius:10px;background:#050507;display:block">
+                      <a class="output-dl-btn" x-show="batch.state.last_image_rel"
+                         :href="batch.state.last_image_rel ? `/api/output/file?path=${encodeURIComponent(batch.state.last_image_rel)}&download=1` : '#'"
+                         download @click.stop title="Скачать файл">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                      </a>
+                    </div>
                     <div class="stat-sub" style="margin-top:6px" x-text="batch.state.last_prompt"></div>
                   </div>
                 </template>
@@ -412,6 +491,15 @@
                 <p class="tabular" x-text="`Изображений: ${output.total_images} · Видео: ${output.total_videos} · Показано: ${output.shown} (${output.total_size_str})`"></p>
               </div>
               <div class="row">
+                <label class="status-pill" style="cursor:pointer;user-select:none">
+                  <span class="dot" :class="output.autoRefresh ? 'green' : ''"></span>
+                  <input type="checkbox" x-model="output.autoRefresh"
+                         @change="if (output.autoRefresh && output.pendingNewCount > 0 && output.selected.length === 0) loadOutput(true)"
+                         style="accent-color:var(--gold);margin:0">
+                  <span>Автообновление</span>
+                </label>
+                <button class="btn btn-gold btn-sm" x-show="output.pendingNewCount > 0" @click="loadOutput()"
+                        x-text="`+${output.pendingNewCount} новых — обновить`"></button>
                 <button class="btn" @click="loadOutput()">Обновить</button>
                 <button class="btn btn-gold" @click="buildOutputZip(false)">Собрать ZIP (по фильтру)</button>
                 <a class="btn btn-gold" x-show="output.archive.ready" :href="output.archive.download_url" download>Скачать ZIP</a>
@@ -443,6 +531,11 @@
                 <div class="output-card" :class="{ selected: output.selected.includes(item.rel_path) }" @click="openLightbox(item)">
                   <input type="checkbox" class="output-check" :checked="output.selected.includes(item.rel_path)"
                          @click.stop="toggleOutputSelect(item.rel_path)">
+                  <a class="output-dl-btn" :href="`/api/output/file?path=${encodeURIComponent(item.rel_path)}&download=1`"
+                     download @click.stop title="Скачать файл">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  </a>
+                  <span class="output-kind-badge" x-show="item.kind === 'video'">VIDEO</span>
                   <div class="output-thumb">
                     <template x-if="item.kind === 'image'">
                       <img :src="item.url" :alt="item.name" loading="lazy">
@@ -819,23 +912,46 @@
   </div>
 
   <!-- Output Lightbox Modal -->
-  <div class="modal-backdrop" x-show="output.lightbox" x-transition.opacity x-cloak @click.self="output.lightbox = null">
-    <div class="modal-card" x-show="output.lightbox" @click.stop>
-      <div class="modal-media">
+  <div class="modal-backdrop" x-show="output.lightbox" x-transition.opacity x-cloak @click.self="closeLightbox()">
+    <div class="modal-card" x-ref="lightboxModal" x-show="output.lightbox"
+         :class="{ 'info-hidden': output.lightboxHideInfo, 'is-fullscreen': output.lightboxFullscreen }" @click.stop>
+      <div class="modal-media" :class="{ zoomed: output.lightboxZoom }">
+        <div class="lightbox-toolbar">
+          <button class="btn btn-sm" x-show="output.lightbox?.kind === 'image'"
+                  @click="toggleLightboxZoom()" :title="output.lightboxZoom ? 'Вписать в окно (Z)' : 'Реальный масштаб 1:1 (Z)'"
+                  x-text="output.lightboxZoom ? 'Вписать' : '1:1'"></button>
+          <button class="btn btn-sm" @click="toggleLightboxFullscreen()"
+                  :title="output.lightboxFullscreen ? 'Выйти из полноэкранного режима (F)' : 'На весь экран (F)'"
+                  x-text="output.lightboxFullscreen ? '⤢ Обычный' : '⛶ Весь экран'"></button>
+          <button class="btn btn-sm" x-show="!output.lightboxFullscreen"
+                  @click="output.lightboxHideInfo = !output.lightboxHideInfo"
+                  x-text="output.lightboxHideInfo ? 'Детали' : 'Скрыть панель'"></button>
+          <a class="btn btn-gold btn-sm"
+             :href="output.lightbox ? `/api/output/file?path=${encodeURIComponent(output.lightbox.rel_path)}&download=1` : '#'"
+             download title="Скачать файл">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </a>
+          <button class="btn btn-sm" @click="closeLightbox()" title="Закрыть (Esc)">✕</button>
+        </div>
+
+        <button class="lightbox-nav prev" x-show="output.items.length > 1" @click="stepLightbox(-1)" title="Предыдущий (←)">‹</button>
+        <button class="lightbox-nav next" x-show="output.items.length > 1" @click="stepLightbox(1)" title="Следующий (→)">›</button>
+
         <template x-if="output.lightbox?.kind === 'image'">
-          <img :src="output.lightbox.url" :alt="output.lightbox.name">
+          <img :src="output.lightbox.url" :alt="output.lightbox.name" @click="toggleLightboxZoom()">
         </template>
         <template x-if="output.lightbox?.kind === 'video'">
           <video :src="output.lightbox.url" controls autoplay loop></video>
         </template>
       </div>
-      <div class="modal-info">
+      <div class="modal-info" x-show="!output.lightboxHideInfo && !output.lightboxFullscreen">
         <div class="row" style="justify-content:space-between">
           <strong class="mono" style="font-size:13px;word-break:break-all" x-text="output.lightbox?.rel_path"></strong>
-          <button class="btn btn-sm" @click="output.lightbox = null">✕</button>
+          <button class="btn btn-sm" @click="closeLightbox()">✕</button>
         </div>
         <div class="row">
-          <span class="badge badge-dim tabular" x-text="output.lightbox?.size_str"></span>
+          <span class="badge badge-dim tabular" x-show="output.lightbox?.size_str || output.lightboxMeta?.size_str"
+                x-text="output.lightbox?.size_str || output.lightboxMeta?.size_str"></span>
           <span class="badge badge-gold tabular" x-show="output.lightboxMeta?.width"
                 x-text="`${output.lightboxMeta?.width}×${output.lightboxMeta?.height}`"></span>
         </div>
@@ -845,12 +961,12 @@
               <label style="font-size:12px;color:var(--text-dim)">Промпт из PNG</label>
               <button class="btn btn-sm" @click="copyText(output.lightboxMeta.prompts[0], 'Промпт скопирован')">Копировать</button>
             </div>
-            <div class="log-box" style="max-height:220px" x-text="output.lightboxMeta.prompts[0]"></div>
+            <div class="log-box" style="max-height:260px" x-text="output.lightboxMeta.prompts[0]"></div>
           </div>
         </template>
         <div class="row" style="margin-top:auto">
-          <button class="btn btn-sm" @click="stepLightbox(-1)">←</button>
-          <button class="btn btn-sm" @click="stepLightbox(1)">→</button>
+          <button class="btn btn-sm" @click="stepLightbox(-1)" x-show="output.items.length > 1">←</button>
+          <button class="btn btn-sm" @click="stepLightbox(1)" x-show="output.items.length > 1">→</button>
           <a class="btn btn-gold btn-sm" :href="output.lightbox ? `/api/output/file?path=${encodeURIComponent(output.lightbox.rel_path)}&download=1` : '#'" download>Скачать</a>
           <button class="btn btn-danger btn-sm" @click="deleteOutputPaths([output.lightbox.rel_path])">Удалить</button>
         </div>

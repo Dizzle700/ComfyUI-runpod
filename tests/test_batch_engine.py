@@ -287,6 +287,135 @@ class BatchEngineTests(unittest.TestCase):
             self.assertEqual(callback_result.get("files"), [str(f1)])
             self.assertIn("4/4", callback_result.get("summary", ""))
 
+    def test_detect_and_apply_resolution_selector_megapixels_and_pixels(self):
+        wf = {
+            "49": {
+                "class_type": "ResolutionSelector",
+                "inputs": {"aspect_ratio": "3:2 (Photo)", "megapixels": 7.0, "multiple": 8},
+            },
+            "30:5": {
+                "class_type": "EmptyLatentImage",
+                "inputs": {"width": ["49", 0], "height": ["49", 1], "batch_size": 1},
+            },
+        }
+        cfg = engine.detect_resolution_config(wf)
+        self.assertTrue(cfg["supported"])
+        self.assertEqual(cfg["mode"], "megapixels")
+        self.assertEqual(cfg["aspect_ratio"], "3:2")
+        self.assertEqual(cfg["megapixels"], 7.0)
+        self.assertEqual((cfg["width"], cfg["height"]), (3320, 2216))
+        self.assertEqual(cfg["linked_nodes"], ["30:5"])
+
+        wf_mp = copy.deepcopy(wf)
+        changed = engine.apply_resolution_override(
+            wf_mp,
+            {"enabled": True, "input_mode": "megapixels", "aspect_ratio": "16:9", "megapixels": 1.5},
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(wf_mp["49"]["inputs"]["aspect_ratio"], "16:9 (Widescreen)")
+        self.assertEqual(wf_mp["49"]["inputs"]["megapixels"], 1.5)
+
+        wf_px = copy.deepcopy(wf)
+        changed_px = engine.apply_resolution_override(
+            wf_px,
+            {"enabled": True, "input_mode": "pixels", "width": 1344, "height": 768},
+        )
+        self.assertEqual(changed_px, 1)
+        self.assertEqual(wf_px["30:5"]["inputs"]["width"], 1344)
+        self.assertEqual(wf_px["30:5"]["inputs"]["height"], 768)
+
+    def test_detect_and_apply_latent_pixels_and_sync_scheduler(self):
+        wf = {
+            "10": {
+                "class_type": "EmptyFlux2LatentImage",
+                "inputs": {"width": 1024, "height": 1024, "batch_size": 1},
+            },
+            "11": {
+                "class_type": "Flux2Scheduler",
+                "inputs": {"width": 1024, "height": 1024, "steps": 20},
+            },
+        }
+        cfg = engine.detect_resolution_config(wf)
+        self.assertTrue(cfg["supported"])
+        self.assertEqual(cfg["mode"], "pixels")
+        self.assertEqual(cfg["multiple"], 16)
+        self.assertEqual(cfg["linked_nodes"], ["11"])
+
+        wf_px = copy.deepcopy(wf)
+        changed = engine.apply_resolution_override(
+            wf_px,
+            {"enabled": True, "input_mode": "pixels", "width": 1925, "height": 1082},
+        )
+        self.assertEqual(changed, 2)
+        self.assertEqual(wf_px["10"]["inputs"]["width"], 1920)
+        self.assertEqual(wf_px["10"]["inputs"]["height"], 1088)
+        self.assertEqual(wf_px["11"]["inputs"]["width"], 1920)
+        self.assertEqual(wf_px["11"]["inputs"]["height"], 1088)
+
+        wf_mp = copy.deepcopy(wf)
+        engine.apply_resolution_override(
+            wf_mp,
+            {"enabled": True, "input_mode": "megapixels", "aspect_ratio": "16:9", "megapixels": 2.0},
+        )
+        self.assertEqual(wf_mp["10"]["inputs"]["width"], 1936)
+        self.assertEqual(wf_mp["10"]["inputs"]["height"], 1088)
+
+    def test_detect_and_apply_scale_to_total_pixels(self):
+        wf = {
+            "20": {
+                "class_type": "ImageScaleToTotalPixels",
+                "inputs": {"upscale_method": "lanczos", "megapixels": 1.0},
+            }
+        }
+        cfg = engine.detect_resolution_config(wf)
+        self.assertTrue(cfg["supported"])
+        self.assertEqual(cfg["mode"], "scale_megapixels")
+
+        changed = engine.apply_resolution_override(
+            wf, {"enabled": True, "input_mode": "megapixels", "megapixels": 2.5}
+        )
+        self.assertEqual(changed, 1)
+        self.assertEqual(wf["20"]["inputs"]["megapixels"], 2.5)
+
+    def test_runner_applies_resolution_override_to_submitted_prompt(self):
+        wf = copy.deepcopy(SAMPLE_WORKFLOW)
+        wf["6"] = {
+            "class_type": "EmptySD3LatentImage",
+            "inputs": {"width": 1024, "height": 1024, "batch_size": 1},
+        }
+        submitted = []
+
+        def fake_http(url, payload=None, timeout=15):
+            if url.endswith("/prompt"):
+                submitted.append(payload["prompt"])
+                return 200, {"prompt_id": "pid-res"}
+            return 200, {"queue_running": [], "queue_pending": []}
+
+        runner = engine.BatchRunner(poll_interval=0.01)
+        with patch.object(engine, "_http_json", side_effect=fake_http):
+            ok, _ = runner.start(
+                "http://127.0.0.1:8188",
+                wf,
+                "2",
+                "text",
+                ["one portrait"],
+                sequential=False,
+                resolution_override={
+                    "enabled": True,
+                    "input_mode": "megapixels",
+                    "aspect_ratio": "16:9",
+                    "megapixels": 1.5,
+                },
+            )
+            self.assertTrue(ok)
+            deadline = time.time() + 5
+            while runner.is_running() and time.time() < deadline:
+                time.sleep(0.02)
+
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0]["6"]["inputs"]["width"], 1680)
+        self.assertEqual(submitted[0]["6"]["inputs"]["height"], 944)
+
 
 if __name__ == "__main__":
     unittest.main()
