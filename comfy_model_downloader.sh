@@ -481,7 +481,7 @@ try_aria2c_download() {
         --min-split-size=4M
         --max-tries=3
         --retry-wait=2
-        --summary-interval=15
+        --summary-interval="${COMFY_ARIA2_SUMMARY_INTERVAL:-2}"
         --console-log-level=warn
         --user-agent="comfy-model-downloader/1.0"
         --dir="$target_dir"

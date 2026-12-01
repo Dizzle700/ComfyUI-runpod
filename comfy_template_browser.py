@@ -9,7 +9,10 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
+import site
 import sqlite3
+import sys
 from urllib.parse import urlparse
 
 
@@ -32,6 +35,8 @@ TYPE_FILTER_CHOICES = [
 
 SORT_CHOICES = [
     "📅 Новые сверху (по дате)",
+    "🔥 Популярные",
+    "💾 По размеру",
     "📅 Старые сверху",
     "🔤 По названию",
     "📦 По кол-ву моделей",
@@ -42,6 +47,98 @@ SOURCE_FILTER_CHOICES = [
     "Официальные ComfyUI",
     "База API (SQLite)",
 ]
+
+_SAFE_THUMB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_THUMBNAIL_CACHE = {}
+_MEDIA_INDEX_CACHE = None
+
+
+def _build_media_index():
+    """Index preview image files across installed comfyui_workflow_templates_media_* packages."""
+    global _MEDIA_INDEX_CACHE
+    if _MEDIA_INDEX_CACHE is not None:
+        return _MEDIA_INDEX_CACHE
+
+    search_roots = []
+    override = os.environ.get("COMFY_OFFICIAL_MEDIA_DIRS", "")
+    for part in override.split(os.pathsep):
+        if part and os.path.isdir(part):
+            search_roots.append(Path(part))
+
+    candidate_bases = []
+    try:
+        candidate_bases.extend(site.getsitepackages())
+    except Exception:
+        pass
+    candidate_bases.extend(sys.path)
+
+    seen_dirs = set()
+    for base in candidate_bases:
+        if not base or not os.path.isdir(base):
+            continue
+        base_path = Path(base)
+        for pkg_dir in base_path.glob("comfyui_workflow_templates_media*"):
+            if pkg_dir.is_dir() and pkg_dir.suffix != ".dist-info":
+                real = str(pkg_dir.resolve())
+                if real not in seen_dirs:
+                    seen_dirs.add(real)
+                    search_roots.append(pkg_dir)
+
+    index = {}
+    for root in search_roots:
+        for ext in ("*.webp", "*.jpg", "*.jpeg", "*.png"):
+            for img_path in root.rglob(ext):
+                if img_path.is_file():
+                    index.setdefault(img_path.name, str(img_path))
+    _THUMBNAIL_CACHE.clear()
+    _MEDIA_INDEX_CACHE = index
+    return index
+
+
+def find_template_thumbnail(template_name):
+    """Return local path to a template preview image, or None if unavailable."""
+    if not template_name or not _SAFE_THUMB_ID_RE.match(str(template_name)):
+        return None
+    key = str(template_name)
+    if key in _THUMBNAIL_CACHE:
+        return _THUMBNAIL_CACHE[key]
+
+    resolved = None
+    try:
+        cwt = importlib.import_module("comfyui_workflow_templates")
+        entry = cwt.get_template_entry(key)
+        assets = getattr(entry, "assets", None) if entry else None
+        if assets:
+            image_assets = [
+                a for a in assets
+                if str(getattr(a, "filename", "")).lower().endswith((".webp", ".png", ".jpg", ".jpeg"))
+            ]
+            image_assets.sort(key=lambda a: (0 if "-1." in str(a.filename) else 1, str(a.filename)))
+            for asset in image_assets:
+                candidate = cwt.get_asset_path(entry.template_id, asset.filename)
+                if candidate and os.path.isfile(candidate):
+                    resolved = candidate
+                    break
+    except Exception:
+        resolved = None
+
+    if not resolved:
+        index = _build_media_index()
+        for suffix in ("-1.webp", ".webp", "-1.jpg", "-1.png", ".jpg", ".png"):
+            candidate = index.get(f"{key}{suffix}")
+            if candidate and os.path.isfile(candidate):
+                resolved = candidate
+                break
+
+    _THUMBNAIL_CACHE[key] = resolved
+    return resolved
+
+
+def resolve_thumbnail_by_id(thumb_id):
+    """Validate thumb_id safely (no traversal) and resolve thumbnail path."""
+    if not thumb_id or not isinstance(thumb_id, str) or not _SAFE_THUMB_ID_RE.match(thumb_id) or ".." in thumb_id:
+        return None
+    return find_template_thumbnail(thumb_id)
 
 
 def infer_template_type(name="", category="", tags=None, media_type=""):
@@ -158,6 +255,9 @@ def load_official_templates(templates_dir=None, lang="ru"):
             media_type = str(tpl.get("mediaType") or "")
             kind = infer_template_type(name=name, category=cat_title, tags=tags, media_type=media_type)
             is_cloud_api = name.startswith("api_") or "API" in tags
+            size_bytes = int(tpl.get("size") or 0)
+            usage = int(tpl.get("usage") or 0)
+            has_thumb = bool(find_template_thumbnail(name))
 
             entries.append({
                 "key": f"official:{name}",
@@ -175,6 +275,10 @@ def load_official_templates(templates_dir=None, lang="ru"):
                 "is_cloud_api": is_cloud_api,
                 "models": None,  # lazy-loaded from workflow_path when inspected
                 "model_count_hint": len(model_labels),
+                "size_bytes": size_bytes,
+                "usage": usage,
+                "thumb_id": name,
+                "has_thumb": has_thumb,
                 "description": str(tpl.get("description") or ""),
             })
     return entries
@@ -191,7 +295,7 @@ def load_sqlite_templates(db_path):
         with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT id, name, category, model_count, api_json, workflow_json FROM templates ORDER BY id"
+                "SELECT id, name, category, blueprint_file, model_count, api_json, workflow_json FROM templates ORDER BY id"
             ).fetchall()
             models_by_tpl = {}
             for mrow in conn.execute("SELECT template_id, name, directory, url FROM models ORDER BY id"):
@@ -204,6 +308,9 @@ def load_sqlite_templates(db_path):
                 tid = row["id"]
                 name = str(row["name"] or "")
                 cat = str(row["category"] or "")
+                bp_file = str(row["blueprint_file"] or "")
+                thumb_id = Path(bp_file).stem if bp_file else ""
+                has_thumb = bool(find_template_thumbnail(thumb_id)) if thumb_id else False
                 kind = infer_template_type(name=name, category=cat)
                 models = models_by_tpl.get(tid, [])
                 entries.append({
@@ -223,6 +330,10 @@ def load_sqlite_templates(db_path):
                     "is_cloud_api": False,
                     "models": models,
                     "model_count_hint": len(models),
+                    "size_bytes": 0,
+                    "usage": 0,
+                    "thumb_id": thumb_id,
+                    "has_thumb": has_thumb,
                     "description": "",
                 })
     except sqlite3.Error:
@@ -294,6 +405,10 @@ def filter_and_sort_templates(
 
     if sort_by == "📅 Старые сверху":
         result.sort(key=lambda x: (x["date"] == "", x["date"], x["title"].lower()))
+    elif sort_by == "🔥 Популярные":
+        result.sort(key=lambda x: (-x.get("usage", 0), x["date"] == "", x["title"].lower()))
+    elif sort_by == "💾 По размеру":
+        result.sort(key=lambda x: (-x.get("size_bytes", 0), x["title"].lower()))
     elif sort_by == "🔤 По названию":
         result.sort(key=lambda x: x["title"].lower())
     elif sort_by == "📦 По кол-ву моделей":

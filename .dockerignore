@@ -16,6 +16,8 @@
 !KRea.txt
 !docker/
 !docker/**
+!static/
+!static/**
 **/.env*
 **/__pycache__/
 **/*.pyc

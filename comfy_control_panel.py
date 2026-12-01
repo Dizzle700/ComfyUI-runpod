@@ -1,29 +1,42 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""ComfyUI Runpod Control Panel — FastAPI backend + Luxury Minimalism Alpine.js UI."""
 
-import os
-import subprocess
-import signal
-import time
-import shutil
-import threading
-import zipfile
-import queue
-import shlex
-import sys
-import secrets
-import sqlite3
-import json
+import asyncio
 import base64
 import binascii
-from urllib.request import urlopen
 from collections import deque
+import concurrent.futures
 from contextlib import asynccontextmanager
-from urllib.parse import urlsplit
+import hashlib
+import hmac
+import json
+import os
+import queue
+import secrets
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import List
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import urlopen
+import zipfile
+
 import psutil
+import uvicorn
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 # Определение путей
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 SECRET_ENV_FILE = os.environ.get(
     "COMFY_SECRET_FILE",
     os.path.join(BASE_DIR, ".env.secrets"),
@@ -65,7 +78,10 @@ def load_secret_environment():
 
 load_secret_environment()
 
-COMFY_DIR = os.environ.get("COMFY_DIR", "/workspace/ComfyUI" if os.path.exists("/workspace") else os.path.join(BASE_DIR, "ComfyUI"))
+COMFY_DIR = os.environ.get(
+    "COMFY_DIR",
+    "/workspace/ComfyUI" if os.path.exists("/workspace") else os.path.join(BASE_DIR, "ComfyUI"),
+)
 LOG_FILE = os.path.join(COMFY_DIR, "comfyui.log")
 OUTPUT_DIR = os.path.join(COMFY_DIR, "output")
 DOWNLOADER_SCRIPT = os.path.join(BASE_DIR, "comfy_model_downloader.sh")
@@ -76,10 +92,16 @@ FILE_DOWNLOAD_DIR = os.environ.get(
 )
 os.makedirs(FILE_DOWNLOAD_DIR, exist_ok=True)
 os.chmod(FILE_DOWNLOAD_DIR, 0o700)
+
 CHUNK_UPLOAD_TOKEN = secrets.token_urlsafe(32)
 CHUNK_UPLOAD_MAX_BYTES = 8 * 1024 * 1024
 chunk_upload_sessions = {}
 chunk_upload_lock = threading.Lock()
+
+SESSION_COOKIE_NAME = "comfy_panel_session"
+SESSION_SECRET = secrets.token_bytes(32)
+SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
+
 DEFAULT_COMFY_ARGS = os.environ.get(
     "COMFY_ARGS",
     "--listen 0.0.0.0 --port 8188 --highvram",
@@ -103,7 +125,6 @@ active_download_processes = []
 active_download_processes_lock = threading.Lock()
 download_cancelled = False
 
-
 # Фоновые задачи подготовки файлов для скачивания.
 archive_job_lock = threading.Lock()
 archive_jobs = {
@@ -112,7 +133,7 @@ archive_jobs = {
     "workspace": {"state": "idle", "path": None, "message": "", "started": 0.0},
 }
 
-# Прогресс скачивания моделей (визуальный индикатор)
+# Структурированный прогресс скачивания моделей (включая прогресс по каждому файлу)
 _dl_progress = {
     "active": False,
     "mode": "",
@@ -121,21 +142,84 @@ _dl_progress = {
     "completed": 0,
     "failed": 0,
     "last_line": "",
+    "items": [],
 }
 _dl_progress_lock = threading.Lock()
+
+
+class _SSESubscriber:
+    """Per-connection SSE wake-up handle and dirty-topic accumulator."""
+
+    __slots__ = ("loop", "event", "topics")
+
+    def __init__(self, loop):
+        self.loop = loop
+        self.event = asyncio.Event()
+        self.topics = set()
+
+
+_sse_lock = threading.Lock()
+_sse_subscribers = set()
+
+
+def _notify_sse(*topics):
+    """Thread-safe wake-up for connected SSE clients for the given topic names."""
+    if not topics:
+        return
+    with _sse_lock:
+        subscribers = list(_sse_subscribers)
+        for sub in subscribers:
+            sub.topics.update(topics)
+    for sub in subscribers:
+        try:
+            sub.loop.call_soon_threadsafe(sub.event.set)
+        except RuntimeError:
+            pass
 
 
 def set_download_progress(**kwargs):
     with _dl_progress_lock:
         _dl_progress.update(kwargs)
+    _notify_sse("downloads", "overview")
 
 
 def reset_download_progress():
     with _dl_progress_lock:
-        _dl_progress.update(
-            active=False, mode="", started=0.0,
-            total=0, completed=0, failed=0, last_line="",
-        )
+        _dl_progress["active"] = False
+        _dl_progress["mode"] = ""
+        _dl_progress["started"] = 0.0
+    _notify_sse("downloads", "overview")
+
+
+def init_download_items(items):
+    with _dl_progress_lock:
+        _dl_progress["items"] = [
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "folder": item.get("folder", ""),
+                "url": item.get("url", ""),
+                "status": item.get("status", "queued"),
+                "percent": float(item.get("percent", 0.0)),
+                "speed": "",
+                "eta": "",
+                "transferred": "",
+                "last_line": "",
+            }
+            for item in items
+        ]
+    _notify_sse("downloads")
+
+
+def update_download_item(item_id, **kwargs):
+    if not item_id:
+        return
+    with _dl_progress_lock:
+        for item in _dl_progress["items"]:
+            if item["id"] == item_id:
+                item.update(kwargs)
+                break
+    _notify_sse("downloads")
 
 
 def add_download_log(text):
@@ -143,141 +227,25 @@ def add_download_log(text):
         download_logs.append(text)
     with _dl_progress_lock:
         _dl_progress["last_line"] = text
+    _notify_sse("downloads")
+
 
 def get_download_logs():
     with download_lock:
         return "\n".join(download_logs)
 
 
-def _escape_html(text):
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def get_download_progress_html():
-    """Возвращает HTML-виджет с текущим состоянием загрузки моделей."""
-    with _dl_progress_lock:
-        state = dict(_dl_progress)
-
-    style_base = (
-        "padding:12px;border-radius:8px;"
-        "background:var(--background-fill-secondary);"
-        "border:1px solid var(--border-color-primary)"
-    )
-    pulse_css = (
-        "<style>"
-        "@keyframes dlpulse{0%,100%{opacity:1}50%{opacity:.4}}"
-        "@keyframes dlslide{0%{margin-left:0}50%{margin-left:70%}100%{margin-left:0}}"
-        "</style>"
-    )
-
-    if not state["active"]:
-        if download_job_lock.locked():
-            return (
-                f'<div style="{style_base}">'
-                '<div style="display:flex;align-items:center;gap:8px">'
-                '<div style="width:12px;height:12px;border-radius:50%;'
-                'background:#f59e0b;animation:dlpulse 1.5s infinite"></div>'
-                '<span>\u23f3 Подготовка загрузки\u2026</span></div>'
-                f'{pulse_css}</div>'
-            )
-        return (
-            f'<div style="{style_base}">'
-            '<div style="display:flex;align-items:center;gap:8px">'
-            '<div style="width:12px;height:12px;border-radius:50%;background:#6b7280"></div>'
-            '<span>\U0001f4a4 Нет активных загрузок</span></div></div>'
-        )
-
-    elapsed = time.time() - state["started"] if state["started"] else 0
-    elapsed_str = format_elapsed_time(elapsed)
-
-    if state["mode"] == "batch" and state["total"] > 0:
-        done = state["completed"] + state["failed"]
-        pct = done / state["total"] * 100
-        title = f"\U0001f4e6 Пакетная загрузка: {done}/{state['total']}"
-        if state["failed"]:
-            title += f" (ошибок: {state['failed']})"
-        bar = (
-            '<div style="width:100%;height:8px;background:var(--border-color-primary);'
-            'border-radius:4px;overflow:hidden;margin:8px 0">'
-            f'<div style="width:{pct:.1f}%;height:100%;'
-            'background:linear-gradient(90deg,#f97316,#fb923c);border-radius:4px;'
-            'transition:width .5s ease"></div></div>'
-        )
-    else:
-        title = "\u2b07\ufe0f Загрузка модели"
-        bar = (
-            '<div style="width:100%;height:8px;background:var(--border-color-primary);'
-            'border-radius:4px;overflow:hidden;margin:8px 0">'
-            '<div style="width:30%;height:100%;'
-            'background:linear-gradient(90deg,#f97316,#fb923c);border-radius:4px;'
-            'animation:dlslide 1.5s ease-in-out infinite"></div></div>'
-        )
-
-    last = _escape_html(state["last_line"])
-    if len(last) > 150:
-        last = last[:147] + "\u2026"
-
-    return (
-        f'<div style="{style_base}">'
-        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">'
-        '<div style="width:12px;height:12px;border-radius:50%;background:#22c55e;'
-        'animation:dlpulse 1.5s infinite"></div>'
-        f'<strong>{title}</strong>'
-        f'<span style="margin-left:auto;color:var(--body-text-color-subdued)">\u23f1 {elapsed_str}</span>'
-        f'</div>{bar}'
-        f'<div style="font-size:.85em;color:var(--body-text-color-subdued);'
-        f'word-break:break-all">{last}</div>'
-        f'{pulse_css}</div>'
-    )
-
-# Устанавливаем пакеты тем же Python, которым запущена панель.
 def build_pip_cmd(*args):
     return [sys.executable, "-m", "pip", "install", *args]
 
-def get_system_stats():
-    # Загрузка CPU и RAM
-    cpu_percent = psutil.cpu_percent()
-    ram = psutil.virtual_memory()
-    ram_percent = ram.percent
-    
-    # Свободное место на диске /workspace или корневом разделе
-    disk_path = "/workspace" if os.path.exists("/workspace") else "/"
-    disk = shutil.disk_usage(disk_path)
-    disk_free_gb = disk.free / (1024**3)
-    disk_total_gb = disk.total / (1024**3)
-    disk_percent = (disk.total - disk.free) / disk.total * 100
-
-    # Попытка получить статус GPU через nvidia-smi
-    gpu_info = "Нет GPU или nvidia-smi недоступен"
-    try:
-        gpu_out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            encoding="utf-8"
-        ).strip()
-        parts = gpu_out.split(", ")
-        if len(parts) >= 5:
-            gpu_info = f"🔥 {parts[0]} | Темп: {parts[1]}°C | Загрузка: {parts[2]}% | Память: {parts[3]}MB / {parts[4]}MB"
-    except Exception:
-        pass
-
-    # Форматированный HTML
-    stats_html = f"""
-    <div style="padding: 10px; border-radius: 8px; background-color: var(--background-fill-secondary); border: 1px solid var(--border-color-primary);">
-        <p>📊 <b>Процессор (CPU):</b> {cpu_percent}%</p>
-        <p>💾 <b>ОЗУ (RAM):</b> {ram_percent}% ({ram.used / (1024**3):.1f} GB / {ram.total / (1024**3):.1f} GB)</p>
-        <p>💽 <b>Диск ({disk_path}):</b> {disk_percent:.1f}% (Свободно {disk_free_gb:.1f} GB из {disk_total_gb:.1f} GB)</p>
-        <p>🎮 <b>Видеокарта (GPU):</b> {gpu_info}</p>
-    </div>
-    """
-    return stats_html
 
 def _is_comfy_process(proc):
     """Return True if proc is ComfyUI's main.py running from COMFY_DIR."""
-    cmd = proc.info.get('cmdline') or []
+    cmd = proc.info.get("cmdline") or []
     if not cmd:
         return False
-    has_python = any('python' in os.path.basename(part).lower() for part in cmd[:2])
-    main_args = [part for part in cmd[1:] if os.path.basename(part) == 'main.py']
+    has_python = any("python" in os.path.basename(part).lower() for part in cmd[:2])
+    main_args = [part for part in cmd[1:] if os.path.basename(part) == "main.py"]
     if not (has_python and main_args):
         return False
     comfy_real = os.path.realpath(COMFY_DIR)
@@ -292,33 +260,30 @@ def _is_comfy_process(proc):
 
 def get_comfy_status():
     global comfy_process, is_installing
-    
+
     with install_lock:
         if is_installing:
             return "⏳ Установка (Installing...)", "Выполняется сборка окружения"
-            
-    # Проверяем, существует ли папка ComfyUI
+
     if not os.path.exists(COMFY_DIR):
         return "🔴 Не установлено (Not Installed)", f"Папка {COMFY_DIR} отсутствует"
-        
+
     with process_lock:
-        # Проверяем наш внутренний дескриптор процесса
         if comfy_process is not None:
             poll = comfy_process.poll()
             if poll is None:
                 return "🟢 Запущен (Running)", f"PID: {comfy_process.pid}"
-            else:
-                comfy_process = None
-        
-        # Проверяем, запущен ли main.py ComfyUI в системе глобально
-        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+            comfy_process = None
+
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
                 if _is_comfy_process(proc):
                     return "🟢 Запущен извне (Running externally)", f"PID: {proc.info['pid']}"
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
-                
+
         return "🔴 Остановлен (Stopped)", "Нет активного процесса"
+
 
 def start_comfy(args, wait_seconds=2):
     global comfy_process
@@ -329,39 +294,32 @@ def start_comfy(args, wait_seconds=2):
     if not os.path.exists(COMFY_DIR):
         return f"Папка ComfyUI не найдена по пути: {COMFY_DIR}. Сначала выполните установку."
 
-    # Создаем файл логов, если его нет
     os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    
-    # shlex корректно сохраняет аргументы с пробелами и кавычками.
     try:
         arg_list = shlex.split(args or "")
     except ValueError as exc:
         return f"Ошибка в аргументах запуска: {exc}"
-    
-    # ComfyUI использует то же готовое Python-окружение RunPod, что и панель.
-    python_exe = sys.executable
 
+    python_exe = sys.executable
     try:
-        # Запускаем в фоновом режиме, перенаправляя логи в файл
         log_file_obj = open(LOG_FILE, "a")
         log_file_obj.write(f"\n--- ЗАПУСК CONTROL PANEL: {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
         log_file_obj.flush()
-        
+
         with process_lock:
             proc = subprocess.Popen(
                 [python_exe, "main.py"] + arg_list,
                 cwd=COMFY_DIR,
                 stdout=log_file_obj,
                 stderr=log_file_obj,
-                preexec_fn=os.setsid # Создаем группу процессов для надежного завершения
+                preexec_fn=os.setsid,
             )
             comfy_process = proc
-        
-        # Popen дублирует fd; родительский дескриптор больше не нужен
+
         log_file_obj.close()
-        
+
         if wait_seconds > 0:
-            time.sleep(wait_seconds) # Даем процессу инициализироваться при ручном старте
+            time.sleep(wait_seconds)
         with process_lock:
             if proc.poll() is not None:
                 return_code = proc.returncode
@@ -369,39 +327,36 @@ def start_comfy(args, wait_seconds=2):
                     comfy_process = None
                 return f"ComfyUI завершился сразу после запуска (код {return_code}). Проверьте {LOG_FILE}"
         return f"Запущено! Логи пишутся в {LOG_FILE}"
-    except Exception as e:
-        return f"Ошибка при запуске: {str(e)}"
+    except Exception as exc:
+        return f"Ошибка при запуске: {exc}"
+
 
 def stop_comfy():
     global comfy_process
-    status, pid_info = get_comfy_status()
+    status, _ = get_comfy_status()
     if "Остановлен" in status:
         return "ComfyUI уже остановлен."
 
     try:
-        # Пытаемся остановить наш процесс через группу процессов
         with process_lock:
             if comfy_process is not None:
                 os.killpg(os.getpgid(comfy_process.pid), signal.SIGTERM)
                 comfy_process.wait(timeout=5)
                 comfy_process = None
                 return "Процесс остановлен."
-        
-        # Если запущен извне, ищем и убиваем только процессы main.py из COMFY_DIR
+
         killed = 0
-        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
                 if _is_comfy_process(proc):
-                    os.kill(proc.info['pid'], signal.SIGTERM)
+                    os.kill(proc.info["pid"], signal.SIGTERM)
                     killed += 1
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
         if killed > 0:
             return f"Завершено {killed} внешних процессов ComfyUI."
-            
         return "Не удалось найти активный процесс для остановки."
-    except Exception as e:
-        # Force kill
+    except Exception as exc:
         try:
             with process_lock:
                 if comfy_process is not None:
@@ -410,16 +365,17 @@ def stop_comfy():
                     return "Процесс принудительно убит (SIGKILL)."
         except Exception:
             pass
-        return f"Ошибка при остановке: {str(e)}"
+        return f"Ошибка при остановке: {exc}"
+
 
 def restart_comfy(args):
     stop_result = stop_comfy()
-    time.sleep(3)
+    time.sleep(2)
     start_result = start_comfy(args)
-    return f"{stop_result}\n{start_result}"
+    return f"{stop_result} {start_result}"
 
 
-# Ранний старт ComfyUI до тяжёлого импорта Gradio и сборки UI:
+# Ранний старт ComfyUI до подъёма веб-сервера:
 # ComfyUI инициализирует PyTorch/CUDA параллельно с запуском панели.
 if __name__ == "__main__":
     _early_user = os.environ.get("PANEL_USER", "").strip()
@@ -440,10 +396,6 @@ if __name__ == "__main__":
             flush=True,
         )
 
-import gradio as gr
-import uvicorn
-from fastapi import FastAPI, HTTPException, Request
-
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import comfy_batch_engine as batch_engine
@@ -454,90 +406,126 @@ batch_runner = batch_engine.BatchRunner()
 _batch_loaded_workflow = {}
 _batch_workflow_lock = threading.Lock()
 
-# is_installing и install_lock определены выше, в блоке глобальных переменных
+
+def get_structured_system_stats():
+    cpu_percent = psutil.cpu_percent()
+    ram = psutil.virtual_memory()
+    disk_path = "/workspace" if os.path.exists("/workspace") else "/"
+    disk = shutil.disk_usage(disk_path)
+    gpu_info = {"available": False, "name": None, "temp_c": None, "util_percent": None, "mem_used_mb": None, "mem_total_mb": None}
+    try:
+        gpu_out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            encoding="utf-8",
+            timeout=3,
+        ).strip()
+        first_line = gpu_out.splitlines()[0] if gpu_out else ""
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) >= 5:
+            gpu_info = {
+                "available": True,
+                "name": parts[0],
+                "temp_c": float(parts[1]),
+                "util_percent": float(parts[2]),
+                "mem_used_mb": float(parts[3]),
+                "mem_total_mb": float(parts[4]),
+            }
+    except Exception:
+        pass
+
+    return {
+        "cpu_percent": round(cpu_percent, 1),
+        "ram": {
+            "percent": round(ram.percent, 1),
+            "used_gb": round(ram.used / (1024 ** 3), 2),
+            "total_gb": round(ram.total / (1024 ** 3), 2),
+        },
+        "disk": {
+            "path": disk_path,
+            "free_gb": round(disk.free / (1024 ** 3), 2),
+            "total_gb": round(disk.total / (1024 ** 3), 2),
+            "used_percent": round(((disk.total - disk.free) / disk.total * 100.0) if disk.total else 0.0, 1),
+        },
+        "gpu": gpu_info,
+    }
+
 
 def run_installation():
     global is_installing
     if os.environ.get("COMFY_PREBUILT") == "1":
-        return "ComfyUI и зависимости установлены в image. Для обновления соберите новый образ и пересоздайте Pod."
+        return False, "ComfyUI и зависимости установлены в image. Для обновления соберите новый образ и пересоздайте Pod."
     with install_lock:
         if is_installing:
-            return "Установка уже запущена и выполняется в фоновом режиме!"
+            return False, "Установка уже запущена и выполняется в фоновом режиме!"
         is_installing = True
-        
+
     install_script = os.path.join(BASE_DIR, "comfy_install_runpod.sh")
     if not os.path.exists(install_script):
         with install_lock:
             is_installing = False
-        return f"Скрипт установки не найден: {install_script}"
-        
+        return False, f"Скрипт установки не найден: {install_script}"
+
     os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    
+
     def worker():
         global is_installing
         try:
             with open(LOG_FILE, "w", encoding="utf-8") as f:
                 f.write(f"=== СТАРТ УСТАНОВКИ: {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
                 f.flush()
-                
-                # Запускаем скрипт установки с флагом --no-start
                 proc = subprocess.Popen(
                     ["/usr/bin/env", "bash", install_script, "--no-start", "--update"],
-                    stdout=f,
-                    stderr=f,
-                    text=True
+                    stdout=f, stderr=f, text=True,
                 )
                 proc.wait()
-                
                 f.write(f"\n=== УСТАНОВКА ЗАВЕРШЕНА С КОДОМ: {proc.returncode} ===\n")
-        except Exception as e:
+        except Exception as exc:
             try:
                 with open(LOG_FILE, "a", encoding="utf-8") as f:
-                    f.write(f"\nОшибка при установке: {str(e)}\n")
+                    f.write(f"\nОшибка при установке: {exc}\n")
             except Exception:
                 pass
         finally:
             with install_lock:
                 is_installing = False
-                
-    threading.Thread(target=worker, daemon=True).start()
-    return "Установка запущена! Следите за логами в окне справа (нажмите '🔄 Обновить лог')."
 
-def read_logs(num_lines=50):
+    threading.Thread(target=worker, daemon=True).start()
+    return True, "Установка запущена в фоне. Следите за логом консоли."
+
+
+def read_logs(num_lines=100):
     if not os.path.exists(LOG_FILE):
         return "Файл логов пуст или ещё не создан."
-    
-    n = max(1, int(num_lines))
+    n = max(1, min(int(num_lines or 100), 2000))
     try:
-        # Читаем только последние N строк через deque вместо загрузки всего файла
         with open(LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
             tail = deque(f, maxlen=n)
             return "".join(tail)
-    except Exception as e:
-        return f"Не удалось прочитать логи: {str(e)}"
+    except Exception as exc:
+        return f"Не удалось прочитать логи: {exc}"
+
 
 # Установка кастомных нод
 node_logs = deque(maxlen=1000)
 node_lock = threading.Lock()
 
+
 def add_node_log(text):
     with node_lock:
         node_logs.append(text)
+    _notify_sse("node_logs")
+
 
 def get_node_logs():
     with node_lock:
         return "\n".join(node_logs)
 
+
 def run_node_command(cmd, cwd=None):
     """Run an installer command and mirror combined output to the node log."""
     add_node_log(f"$ {shlex.join(cmd)}")
     proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
     if proc.stdout is not None:
         for line in proc.stdout:
@@ -547,86 +535,52 @@ def run_node_command(cmd, cwd=None):
     proc.wait()
     return proc.returncode
 
+
 def install_custom_node(repo_url):
-    if not repo_url.strip():
-        return "Пожалуйста, введите URL git-репозитория ноды."
-    
+    if not (repo_url or "").strip():
+        return False, "Введите URL git-репозитория ноды."
     custom_nodes_dir = os.path.join(COMFY_DIR, "custom_nodes")
     if not os.path.exists(custom_nodes_dir):
-        return f"Папка custom_nodes не найдена. Убедитесь, что ComfyUI установлен."
-        
-    folder_name = repo_url.split("/")[-1]
+        return False, "Папка custom_nodes не найдена. Убедитесь, что ComfyUI установлен."
+
+    repo_url = repo_url.strip()
+    folder_name = repo_url.rstrip("/").split("/")[-1]
     if folder_name.endswith(".git"):
         folder_name = folder_name[:-4]
-    
     target_node_dir = os.path.join(custom_nodes_dir, folder_name)
-    
+
     def worker():
         add_node_log(f"--- Старт установки кастомной ноды: {time.strftime('%H:%M:%S')} ---")
         add_node_log(f"Репозиторий: {repo_url}")
-        
         if os.path.exists(target_node_dir):
             add_node_log(f"Нода {folder_name} уже существует. Пробуем обновить (git pull)...")
-            proc = subprocess.Popen(
-                ["git", "-C", target_node_dir, "pull", "--ff-only"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True
-            )
+            rc = run_node_command(["git", "-C", target_node_dir, "pull", "--ff-only"])
         else:
             add_node_log(f"Клонируем в {target_node_dir}...")
-            proc = subprocess.Popen(
-                ["git", "clone", "--depth", "1", repo_url, target_node_dir],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True
-            )
-            
-        while True:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            add_node_log(line.strip())
-        proc.wait()
-        
-        if proc.returncode != 0:
-            add_node_log(f"⚠️ Ошибка при работе с Git (код {proc.returncode})")
+            rc = run_node_command(["git", "clone", "--depth", "1", repo_url, target_node_dir])
+        if rc != 0:
+            add_node_log(f"⚠️ Ошибка при работе с Git (код {rc})")
             return
-            
         req_file = os.path.join(target_node_dir, "requirements.txt")
         if os.path.exists(req_file):
-            add_node_log(f"Обнаружен requirements.txt. Устанавливаем зависимости...")
-            cmd = build_pip_cmd("-r", req_file)
-                
-            proc_req = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True
-            )
-            while True:
-                line = proc_req.stdout.readline()
-                if not line:
-                    break
-                add_node_log(line.strip())
-            proc_req.wait()
-            add_node_log(f"Установка зависимостей завершена с кодом {proc_req.returncode}")
-            
+            add_node_log("Обнаружен requirements.txt. Устанавливаем зависимости...")
+            rc_pip = run_node_command(build_pip_cmd("-r", req_file))
+            add_node_log(f"Установка зависимостей завершена с кодом {rc_pip}")
         add_node_log(f"--- Установка ноды {folder_name} завершена! Перезапустите ComfyUI. ---")
-        
+
     threading.Thread(target=worker, daemon=True).start()
-    return "Процесс клонирования и установки запущен. Следите за логами в окне ниже."
+    return True, f"Установка ноды `{folder_name}` запущена."
+
 
 def install_sparkvsr():
     custom_nodes_dir = os.path.join(COMFY_DIR, "custom_nodes")
     if not os.path.exists(custom_nodes_dir):
-        return "Папка custom_nodes не найдена. Сначала установите ComfyUI."
+        return False, "Папка custom_nodes не найдена. Сначала установите ComfyUI."
 
     def copy_sparkvsr_workflow(source_workflow):
         if not os.path.exists(source_workflow):
             add_node_log(f"⚠️ Workflow не найден: {source_workflow}")
             return
-
         destinations = [
             os.path.join(COMFY_DIR, "input", "sparkvsr_all_modes_preview.json"),
             os.path.join(COMFY_DIR, "user", "default", "workflows", "sparkvsr_all_modes_preview.json"),
@@ -636,148 +590,81 @@ def install_sparkvsr():
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
                 shutil.copy2(source_workflow, destination)
                 add_node_log(f"Workflow скопирован: {destination}")
-            except Exception as e:
-                add_node_log(f"⚠️ Не удалось скопировать workflow в {destination}: {str(e)}")
+            except Exception as exc:
+                add_node_log(f"⚠️ Не удалось скопировать workflow в {destination}: {exc}")
 
     def worker():
         add_node_log("=== НАЧАЛО УСТАНОВКИ SparkVSR ===")
-        
-        # 1. Клонируем SparkVSR с sparse checkout
         spark_repo_dir = os.path.join(custom_nodes_dir, "SparkVSR")
         spark_plugin_symlink = os.path.join(custom_nodes_dir, "ComfyUI-Spark")
-        
         if not os.path.exists(spark_repo_dir):
             add_node_log("Клонируем репозиторий SparkVSR с sparse checkout...")
-            try:
-                subprocess.run(
-                    ["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", "https://github.com/taco-group/SparkVSR.git", "SparkVSR"],
-                    cwd=custom_nodes_dir, check=True
-                )
-                subprocess.run(
-                    ["git", "sparse-checkout", "set", "ComfyUI-Spark"],
-                    cwd=spark_repo_dir, check=True
-                )
-            except Exception as e:
-                add_node_log(f"⚠️ Ошибка клонирования SparkVSR: {str(e)}")
+            if run_node_command(
+                ["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", "https://github.com/taco-group/SparkVSR.git", "SparkVSR"],
+                cwd=custom_nodes_dir,
+            ) != 0:
+                add_node_log("⚠️ Ошибка клонирования SparkVSR.")
+                return
+            if run_node_command(["git", "sparse-checkout", "set", "ComfyUI-Spark"], cwd=spark_repo_dir) != 0:
+                add_node_log("⚠️ Ошибка sparse-checkout SparkVSR.")
                 return
         else:
-            add_node_log("Репозиторий SparkVSR уже склонирован.")
+            run_node_command(["git", "pull", "--ff-only"], cwd=spark_repo_dir)
 
-        # На повторной установке подтягиваем свежие файлы workflow/custom node.
-        try:
-            subprocess.run(["git", "pull", "--ff-only"], cwd=spark_repo_dir, check=True)
-        except Exception as e:
-            add_node_log(f"⚠️ Не удалось обновить SparkVSR через git pull: {str(e)}")
-            
-        # Создаем симлинк
         if not os.path.exists(spark_plugin_symlink):
-            add_node_log("Создаем символическую ссылку для ComfyUI-Spark...")
             try:
                 os.symlink("SparkVSR/ComfyUI-Spark", spark_plugin_symlink)
-            except Exception as e:
-                add_node_log(f"⚠️ Не удалось создать симлинк: {str(e)}")
-                
-        # 2. Клонируем VideoHelperSuite
+            except Exception as exc:
+                add_node_log(f"⚠️ Не удалось создать симлинк: {exc}")
+
         vhs_dir = os.path.join(custom_nodes_dir, "ComfyUI-VideoHelperSuite")
         if not os.path.exists(vhs_dir):
-            add_node_log("Клонируем VideoHelperSuite...")
-            try:
-                subprocess.run(
-                    ["git", "clone", "--depth", "1", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"],
-                    cwd=custom_nodes_dir, check=True
-                )
-            except Exception as e:
-                add_node_log(f"⚠️ Ошибка клонирования VideoHelperSuite: {str(e)}")
+            if run_node_command(
+                ["git", "clone", "--depth", "1", "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git"],
+                cwd=custom_nodes_dir,
+            ) != 0:
+                add_node_log("⚠️ Ошибка клонирования VideoHelperSuite.")
                 return
-        else:
-            add_node_log("VideoHelperSuite уже установлен.")
 
-        source_workflow = os.path.join(
-            spark_plugin_symlink,
-            "example_workflows",
-            "sparkvsr_all_modes_preview.json",
-        )
-        copy_sparkvsr_workflow(source_workflow)
+        copy_sparkvsr_workflow(os.path.join(spark_plugin_symlink, "example_workflows", "sparkvsr_all_modes_preview.json"))
 
-        # 3. Установка Python зависимостей
-        
-        # Зависимости для ComfyUI-Spark
-        spark_req = os.path.join(spark_plugin_symlink, "requirements.txt")
-        if os.path.exists(spark_req):
-            add_node_log("Устанавливаем зависимости для ComfyUI-Spark...")
-            cmd = build_pip_cmd("-r", spark_req)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            while True:
-                line = proc.stdout.readline()
-                if not line: break
-                add_node_log(line.strip())
-            proc.wait()
-            
-        # Зависимости для VideoHelperSuite
-        vhs_req = os.path.join(vhs_dir, "requirements.txt")
-        if os.path.exists(vhs_req):
-            add_node_log("Устанавливаем зависимости для VideoHelperSuite...")
-            cmd = build_pip_cmd("-r", vhs_req)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            while True:
-                line = proc.stdout.readline()
-                if not line: break
-                add_node_log(line.strip())
-            proc.wait()
-            
-        # Дополнительные зависимости
-        add_node_log("Устанавливаем дополнительные пакеты (peft, einops, fal-client)...")
-        cmd_extra = build_pip_cmd("peft>=0.9.0", "einops>=0.6.0", "fal-client", "requests")
-        proc_extra = subprocess.Popen(cmd_extra, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        while True:
-            line = proc_extra.stdout.readline()
-            if not line: break
-            add_node_log(line.strip())
-        proc_extra.wait()
-        add_node_log(f"Установка дополнительных пакетов завершена с кодом {proc_extra.returncode}")
-        
-        # 4. Скачивание весов
+        for req in (
+            os.path.join(spark_plugin_symlink, "requirements.txt"),
+            os.path.join(vhs_dir, "requirements.txt"),
+        ):
+            if os.path.exists(req):
+                run_node_command(build_pip_cmd("-r", req))
+        run_node_command(build_pip_cmd("peft>=0.9.0", "einops>=0.6.0", "fal-client", "requests"))
+
         loras_dir = os.path.join(COMFY_DIR, "models", "loras")
         os.makedirs(loras_dir, exist_ok=True)
-        
-        # Сначала проверяем, есть ли pisa_sr.pkl в папке со скриптом
         local_pisa = os.path.join(BASE_DIR, "pisa_sr.pkl")
         if os.path.exists(local_pisa):
-            add_node_log("Обнаружен локальный файл pisa_sr.pkl. Копируем в ComfyUI...")
-            try:
-                shutil.copy(local_pisa, os.path.join(loras_dir, "pisa_sr.pkl"))
-                add_node_log("pisa_sr.pkl успешно скопирован!")
-            except Exception as e:
-                add_node_log(f"⚠️ Ошибка копирования pisa_sr.pkl: {str(e)}")
+            shutil.copy(local_pisa, os.path.join(loras_dir, "pisa_sr.pkl"))
+            add_node_log("pisa_sr.pkl скопирован!")
         else:
             hf_token, _ = load_tokens()
             if hf_token:
-                add_node_log("Попытка скачать pisa_sr.pkl с Hugging Face...")
+                env = os.environ.copy()
+                env["HF_TOKEN"] = hf_token
                 try:
-                    env = os.environ.copy()
-                    env["HF_TOKEN"] = hf_token
                     subprocess.run(
                         ["huggingface-cli", "download", "jiangyzy/PiSA-SR", "pisa_sr.pkl", "--local-dir", loras_dir],
-                        env=env, check=True
+                        env=env, check=True,
                     )
                     add_node_log("pisa_sr.pkl успешно скачан!")
-                except Exception as e:
-                    add_node_log(f"⚠️ Не удалось скачать pisa_sr.pkl автоматически: {str(e)}")
-                    add_node_log(f"Скачайте его вручную и положите в {loras_dir}/pisa_sr.pkl")
-            else:
-                add_node_log(f"Локальный pisa_sr.pkl не найден. Для автоматического скачивания настройте Hugging Face Token во вкладке '📥 Загрузчик моделей', либо скачайте его вручную и положите в {loras_dir}/pisa_sr.pkl")
-            
+                except Exception as exc:
+                    add_node_log(f"⚠️ Не удалось скачать pisa_sr.pkl: {exc}")
         add_node_log("=== УСТАНОВКА SparkVSR ЗАВЕРШЕНА! ===")
-        add_node_log("Перезапустите ComfyUI через вкладку Управление. Авто-загрузка workflow работает только после restart и на пустом canvas.")
-        add_node_log("Если workflow не появился автоматически, откройте файл sparkvsr_all_modes_preview.json вручную из /workspace/ComfyUI/input или /workspace/ComfyUI/user/default/workflows.")
 
     threading.Thread(target=worker, daemon=True).start()
-    return "Процесс установки SparkVSR и VideoHelperSuite запущен в фоновом режиме. Логи смотрите ниже."
+    return True, "Установка SparkVSR + VideoHelperSuite запущена в фоне."
+
 
 def install_seedvr2():
     custom_nodes_dir = os.path.join(COMFY_DIR, "custom_nodes")
     if not os.path.isdir(custom_nodes_dir):
-        return "Папка custom_nodes не найдена. Сначала установите ComfyUI."
+        return False, "Папка custom_nodes не найдена. Сначала установите ComfyUI."
 
     repo_url = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git"
     candidate_dirs = [
@@ -785,66 +672,43 @@ def install_seedvr2():
         os.path.join(custom_nodes_dir, "ComfyUI-SeedVR2_VideoUpscaler"),
     ]
 
-    def copy_example_workflows(node_dir):
-        source_dir = os.path.join(node_dir, "example_workflows")
-        if not os.path.isdir(source_dir):
-            add_node_log("Примеры workflow в репозитории не найдены.")
-            return
-
-        destination_dir = os.path.join(COMFY_DIR, "user", "default", "workflows", "SeedVR2")
-        os.makedirs(destination_dir, exist_ok=True)
-        copied = 0
-        for file_name in os.listdir(source_dir):
-            source_path = os.path.join(source_dir, file_name)
-            if os.path.isfile(source_path) and file_name.lower().endswith(".json"):
-                shutil.copy2(source_path, os.path.join(destination_dir, file_name))
-                copied += 1
-        add_node_log(f"Workflow SeedVR2 скопировано: {copied} -> {destination_dir}")
-
     def worker():
         add_node_log(f"=== УСТАНОВКА SEEDVR2: {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
         try:
-            existing_dir = next((path for path in candidate_dirs if os.path.exists(path)), None)
+            existing_dir = next((p for p in candidate_dirs if os.path.exists(p)), None)
             node_dir = existing_dir or candidate_dirs[0]
-
             if existing_dir:
                 if not os.path.isdir(os.path.join(node_dir, ".git")):
-                    add_node_log(f"⚠️ Путь существует, но не является Git-репозиторием: {node_dir}")
+                    add_node_log(f"⚠️ Путь не является Git-репозиторием: {node_dir}")
                     return
-                add_node_log(f"SeedVR2 уже установлен. Обновляем: {node_dir}")
                 if run_node_command(["git", "pull", "--ff-only"], cwd=node_dir) != 0:
-                    add_node_log("⚠️ Не удалось обновить SeedVR2.")
                     return
             else:
-                add_node_log(f"Клонируем SeedVR2 в {node_dir}...")
                 if run_node_command(["git", "clone", "--depth", "1", repo_url, node_dir]) != 0:
-                    add_node_log("⚠️ Не удалось клонировать SeedVR2.")
                     return
 
             requirements_path = os.path.join(node_dir, "requirements.txt")
-            if not os.path.isfile(requirements_path):
-                add_node_log(f"⚠️ requirements.txt не найден: {requirements_path}")
-                return
+            if os.path.isfile(requirements_path):
+                run_node_command(build_pip_cmd("-r", requirements_path))
 
-            add_node_log("Устанавливаем зависимости SeedVR2 в окружение ComfyUI...")
-            if run_node_command(build_pip_cmd("-r", requirements_path)) != 0:
-                add_node_log("⚠️ Установка Python-зависимостей SeedVR2 завершилась с ошибкой.")
-                return
-
-            models_dir = os.path.join(COMFY_DIR, "models", "SEEDVR2")
-            os.makedirs(models_dir, exist_ok=True)
-            copy_example_workflows(node_dir)
-
+            os.makedirs(os.path.join(COMFY_DIR, "models", "SEEDVR2"), exist_ok=True)
+            source_dir = os.path.join(node_dir, "example_workflows")
+            if os.path.isdir(source_dir):
+                dest_dir = os.path.join(COMFY_DIR, "user", "default", "workflows", "SeedVR2")
+                os.makedirs(dest_dir, exist_ok=True)
+                for fn in os.listdir(source_dir):
+                    sp = os.path.join(source_dir, fn)
+                    if os.path.isfile(sp) and fn.lower().endswith(".json"):
+                        shutil.copy2(sp, os.path.join(dest_dir, fn))
             add_node_log("=== SEEDVR2 УСПЕШНО УСТАНОВЛЕН ===")
-            add_node_log(f"Модели будут автоматически загружены при первом запуске в {models_dir}")
-            add_node_log("Перезапустите ComfyUI во вкладке «Управление и мониторинг».")
         except Exception as exc:
             add_node_log(f"⚠️ Ошибка установки SeedVR2: {exc}")
 
     threading.Thread(target=worker, daemon=True).start()
-    return "Установка/обновление SeedVR2 запущена. Следите за логом ниже."
+    return True, "Установка/обновление SeedVR2 запущена в фоне."
 
-# Управление токенами
+
+# Управление токенами и окружением загрузчика
 def load_tokens():
     """Read loaded credentials without exposing their values in the UI."""
     return (
@@ -853,18 +717,15 @@ def load_tokens():
     )
 
 
-def get_secret_status():
+def get_secret_flags():
     secret_names = (
         "HF_TOKEN",
         "CIVITAI_API_TOKEN",
         "NANO_BANANA_API_KEY",
         "FAL_KEY",
     )
-    rows = [
-        f"- `{name}`: {'✅ настроен' if os.environ.get(name) else '➖ не настроен'}"
-        for name in secret_names
-    ]
-    return "### RunPod Secrets\n" + "\n".join(rows)
+    return {name: bool(os.environ.get(name, "").strip()) for name in secret_names}
+
 
 def build_downloader_env():
     env = os.environ.copy()
@@ -876,77 +737,14 @@ def build_downloader_env():
         env["CIVITAI_API_TOKEN"] = civitai_token
     return env, hf_token, civitai_token
 
-# Скачивание моделей
-def run_download_model(url, folder, filename):
-    if not url.strip():
-        return "Пожалуйста, введите URL модели."
-    
-    if not os.path.exists(DOWNLOADER_SCRIPT):
-        return f"Загрузчик не найден: {DOWNLOADER_SCRIPT}"
-
-    if not download_job_lock.acquire(blocking=False):
-        return "Другая загрузка уже выполняется. Дождитесь ее завершения."
-    
-    global download_cancelled
-    with active_download_processes_lock:
-        download_cancelled = False
-    
-    def download_worker():
-        add_download_log(f"--- Старт загрузки: {time.strftime('%H:%M:%S')} ---")
-        add_download_log(f"Ссылка: {url}")
-        
-        cmd = [DOWNLOADER_SCRIPT, "--download", url, "--yes"]
-        if folder and folder != "Автоопределение (Auto-detect)":
-            cmd += ["--folder", folder]
-        if filename.strip():
-            cmd += ["--filename", filename.strip()]
-        
-        # Запуск процесса
-        env, hf_token, civitai_token = build_downloader_env()
-        add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
-        add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
-        
-        return_code = stream_download_process(cmd, env)
-        add_download_log(f"--- Загрузка завершена с кодом {return_code} ---")
-
-    def worker():
-        set_download_progress(
-            active=True, mode="single",
-            started=time.time(), last_line="",
-        )
-        try:
-            download_worker()
-        except Exception as exc:
-            add_download_log(f"Ошибка фоновой загрузки: {exc}")
-        finally:
-            reset_download_progress()
-            download_job_lock.release()
-
-    try:
-        threading.Thread(target=worker, daemon=True).start()
-    except Exception:
-        download_job_lock.release()
-        raise
-    return "Загрузка запущена в фоновом режиме. Перейдите к логу ниже для отслеживания."
-
-def get_uploaded_file_path(uploaded_file):
-    if uploaded_file is None:
-        return ""
-    if isinstance(uploaded_file, str):
-        return uploaded_file
-    if hasattr(uploaded_file, "name"):
-        return uploaded_file.name
-    return ""
 
 def parse_batch_download_line(line):
     line = line.strip()
     if not line or line.startswith("#"):
         return None
-
     fields = shlex.split(line)
     if not fields:
         return None
-
     url = fields[0]
     folder = ""
     i = 1
@@ -965,8 +763,8 @@ def parse_batch_download_line(line):
             i += 1
         else:
             raise ValueError(f"неизвестный аргумент '{option}'")
-
     return url, folder
+
 
 def read_batch_download_entries(list_path):
     entries = []
@@ -978,13 +776,16 @@ def read_batch_download_entries(list_path):
             entries.append((line_number, parsed[0], parsed[1]))
     return entries
 
-def stream_download_process(cmd, env, log_prefix=""):
+
+def stream_download_process(cmd, env, log_prefix="", item_id=None):
     global download_cancelled
     with active_download_processes_lock:
         if download_cancelled:
             add_download_log(f"{log_prefix}Загрузка отменена до старта.")
+            update_download_item(item_id, status="cancelled", last_line="Отменено до старта")
             return -1
 
+    update_download_item(item_id, status="downloading")
     proc = subprocess.Popen(
         cmd,
         env=env,
@@ -992,7 +793,7 @@ def stream_download_process(cmd, env, log_prefix=""):
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
-        preexec_fn=os.setsid
+        preexec_fn=os.setsid,
     )
 
     with active_download_processes_lock:
@@ -1006,120 +807,72 @@ def stream_download_process(cmd, env, log_prefix=""):
             clean_line = line.strip()
             if clean_line:
                 add_download_log(f"{log_prefix}{clean_line}")
+                parsed = panel_utils.parse_download_progress_line(clean_line)
+                updates = {"last_line": clean_line}
+                updates.update(parsed)
+                update_download_item(item_id, **updates)
     finally:
         with active_download_processes_lock:
             if proc in active_download_processes:
                 active_download_processes.remove(proc)
         proc.wait()
+
+    if proc.returncode == 0:
+        update_download_item(item_id, status="done", percent=100.0)
+    elif download_cancelled:
+        update_download_item(item_id, status="cancelled")
+    else:
+        update_download_item(item_id, status="error")
     return proc.returncode
 
-def run_parallel_batch_download(list_path, parallel_count):
-    entries = read_batch_download_entries(list_path)
-    if not entries:
-        add_download_log("В TXT нет ссылок для загрузки.")
-        return
 
-    add_download_log(f"Параллельная загрузка: {len(entries)} моделей, потоков: {parallel_count}")
-    hf_token, civitai_token = load_tokens()
-    add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
-    add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
-
-    tasks = queue.Queue()
-    for entry in entries:
-        tasks.put(entry)
-
-    results = {"ok": 0, "failed": 0}
-    results_lock = threading.Lock()
-
-    def worker(worker_id):
-        env, _, _ = build_downloader_env()
-        while True:
-            with active_download_processes_lock:
-                if download_cancelled:
-                    return
-            try:
-                line_number, url, folder = tasks.get_nowait()
-            except queue.Empty:
-                return
-
-            prefix = f"[W{worker_id} L{line_number}] "
-            add_download_log(f"{prefix}Старт: {url}")
-            cmd = [DOWNLOADER_SCRIPT, "--download", url, "--yes"]
-            if folder:
-                cmd += ["--folder", folder]
-                add_download_log(f"{prefix}Папка: models/{folder}")
-
-            return_code = stream_download_process(cmd, env, prefix)
-            with results_lock:
-                if return_code == 0:
-                    results["ok"] += 1
-                else:
-                    results["failed"] += 1
-                _prog_ok, _prog_fail = results["ok"], results["failed"]
-            set_download_progress(completed=_prog_ok, failed=_prog_fail)
-            add_download_log(f"{prefix}Завершено с кодом {return_code}")
-            tasks.task_done()
-
-    workers = []
-    for index in range(max(1, parallel_count)):
-        thread = threading.Thread(target=worker, args=(index + 1,), daemon=True)
-        workers.append(thread)
-        thread.start()
-    for thread in workers:
-        thread.join()
-
-    add_download_log(f"Итог параллельной загрузки: успешно {results['ok']}, ошибок {results['failed']}")
-
-def run_download_batch(txt_file, parallel_count):
-    list_path = get_uploaded_file_path(txt_file)
-    if not list_path:
-        return "Пожалуйста, загрузите TXT-файл со списком моделей."
-
+def run_download_model(url, folder, filename):
+    url = (url or "").strip()
+    if not url:
+        return False, "Пожалуйста, введите URL модели."
     if not os.path.exists(DOWNLOADER_SCRIPT):
-        return f"Загрузчик не найден: {DOWNLOADER_SCRIPT}"
-
+        return False, f"Загрузчик не найден: {DOWNLOADER_SCRIPT}"
     if not download_job_lock.acquire(blocking=False):
-        return "Другая загрузка уже выполняется. Дождитесь ее завершения."
+        return False, "Другая загрузка уже выполняется. Дождитесь ее завершения."
 
     global download_cancelled
     with active_download_processes_lock:
         download_cancelled = False
 
-    def batch_worker():
-        add_download_log(f"--- Старт пакетной загрузки: {time.strftime('%H:%M:%S')} ---")
-        add_download_log(f"TXT: {list_path}")
-        parallel = max(1, int(parallel_count or 1))
-
-        try:
-            entry_count = len(read_batch_download_entries(list_path))
-        except Exception:
-            entry_count = 0
-        set_download_progress(
-            active=True,
-            mode="batch" if parallel > 1 and entry_count > 0 else "single",
-            started=time.time(),
-            total=entry_count if parallel > 1 else 0,
-            completed=0, failed=0, last_line="",
-        )
-
-        add_download_log("Режим: автоопределение папок; построчные флаги --vae/--loras/--checkpoints/--folder поддерживаются")
-        env, hf_token, civitai_token = build_downloader_env()
-        add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
-        add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
-
-        if parallel == 1:
-            cmd = [DOWNLOADER_SCRIPT, "--batch", list_path]
-            return_code = stream_download_process(cmd, env)
-            add_download_log(f"--- Пакетная загрузка завершена с кодом {return_code} ---")
-        else:
-            run_parallel_batch_download(list_path, parallel)
-            add_download_log("--- Параллельная пакетная загрузка завершена ---")
+    item_name = (filename or "").strip() or os.path.basename(urlsplit(url).path) or "model"
+    item_folder = folder if folder and folder != "Автоопределение (Auto-detect)" else "auto"
+    item_id = f"single-{int(time.time() * 1000)}"
 
     def worker():
+        set_download_progress(
+            active=True, mode="single", started=time.time(),
+            total=1, completed=0, failed=0, last_line=f"Старт: {item_name}",
+        )
+        init_download_items([{
+            "id": item_id, "name": item_name, "folder": item_folder,
+            "url": url, "status": "queued", "percent": 0.0,
+        }])
         try:
-            batch_worker()
+            add_download_log(f"--- Старт загрузки: {time.strftime('%H:%M:%S')} ---")
+            add_download_log(f"Ссылка: {url}")
+            cmd = ["bash", DOWNLOADER_SCRIPT, "--download", url, "--yes"]
+            if folder and folder != "Автоопределение (Auto-detect)":
+                cmd += ["--folder", folder]
+            if (filename or "").strip():
+                cmd += ["--filename", filename.strip()]
+            env, hf_token, civitai_token = build_downloader_env()
+            add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
+            add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
+            rc = stream_download_process(cmd, dict(env), item_id=item_id)
+            with _dl_progress_lock:
+                if rc == 0:
+                    _dl_progress["completed"] = 1
+                else:
+                    _dl_progress["failed"] = 1
+            add_download_log(f"--- Загрузка завершена с кодом {rc} ---")
         except Exception as exc:
-            add_download_log(f"Ошибка пакетной загрузки: {exc}")
+            add_download_log(f"Ошибка фоновой загрузки: {exc}")
+            update_download_item(item_id, status="error", last_line=str(exc))
         finally:
             reset_download_progress()
             download_job_lock.release()
@@ -1129,35 +882,133 @@ def run_download_batch(txt_file, parallel_count):
     except Exception:
         download_job_lock.release()
         raise
-    return "Пакетная загрузка запущена в фоновом режиме. Лог ниже."
+    return True, f"Загрузка `{item_name}` запущена."
+
+
+def run_download_batch_text(raw_text, parallel_count=2):
+    if not (raw_text or "").strip():
+        return False, "Список ссылок пуст."
+    if not os.path.exists(DOWNLOADER_SCRIPT):
+        return False, f"Загрузчик не найден: {DOWNLOADER_SCRIPT}"
+
+    fd, list_path = tempfile.mkstemp(prefix="comfy-batch-dl-", suffix=".txt", dir=FILE_DOWNLOAD_DIR)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(raw_text)
+
+    try:
+        entries = read_batch_download_entries(list_path)
+    except ValueError as exc:
+        os.remove(list_path)
+        return False, f"Ошибка в списке ссылок: {exc}"
+    if not entries:
+        os.remove(list_path)
+        return False, "В списке не найдено ссылок для загрузки."
+
+    if not download_job_lock.acquire(blocking=False):
+        os.remove(list_path)
+        return False, "Другая загрузка уже выполняется. Дождитесь ее завершения."
+
+    global download_cancelled
+    with active_download_processes_lock:
+        download_cancelled = False
+
+    parallel = max(1, min(int(parallel_count or 1), 4))
+    items = [
+        {
+            "id": f"txt-{line_num}",
+            "name": os.path.basename(urlsplit(url).path) or f"file_{line_num}",
+            "folder": folder or "auto",
+            "url": url,
+            "status": "queued",
+            "percent": 0.0,
+        }
+        for line_num, url, folder in entries
+    ]
+
+    def worker():
+        set_download_progress(
+            active=True, mode="batch", started=time.time(),
+            total=len(entries), completed=0, failed=0, last_line="",
+        )
+        init_download_items(items)
+        try:
+            env, hf_token, civitai_token = build_downloader_env()
+            add_download_log(f"--- Пакетная загрузка из списка: {len(entries)} моделей (потоков: {parallel}) ---")
+            add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
+            add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
+
+            tasks = queue.Queue()
+            for entry in entries:
+                tasks.put(entry)
+
+            def _worker():
+                w_env, _, _ = build_downloader_env()
+                while True:
+                    with active_download_processes_lock:
+                        if download_cancelled:
+                            return
+                    try:
+                        line_num, url, folder = tasks.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        cmd = ["bash", DOWNLOADER_SCRIPT, "--download", url, "--yes"]
+                        if folder:
+                            cmd += ["--folder", folder]
+                        rc = stream_download_process(
+                            cmd, dict(w_env), log_prefix=f"[#{line_num}] ", item_id=f"txt-{line_num}"
+                        )
+                        with _dl_progress_lock:
+                            if rc == 0:
+                                _dl_progress["completed"] += 1
+                            else:
+                                _dl_progress["failed"] += 1
+                    finally:
+                        tasks.task_done()
+
+            threads = [threading.Thread(target=_worker, daemon=True) for _ in range(min(parallel, len(entries)))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            add_download_log("=== Пакетная загрузка завершена ===")
+        except Exception as exc:
+            add_download_log(f"Ошибка пакетной загрузки: {exc}")
+        finally:
+            try:
+                os.remove(list_path)
+            except OSError:
+                pass
+            reset_download_progress()
+            download_job_lock.release()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True, f"Запущена загрузка {len(entries)} моделей (потоков: {parallel})."
+
 
 def cancel_download():
     global download_cancelled
     with active_download_processes_lock:
         download_cancelled = True
-        count = len(active_download_processes)
-        if count == 0:
-            return "Нет активных загрузок для отмены."
-        
-        for proc in active_download_processes:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-                add_download_log(f"--- Отправлен сигнал отмены группе процессов {pgid} (PID {proc.pid}) ---")
-            except Exception as e:
-                add_download_log(f"Не удалось остановить процесс {proc.pid}: {e}")
-        
-        return f"Запущено прерывание активных загрузок (остановлено процессов: {count})."
+        procs = list(active_download_processes)
+    count = 0
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                count += 1
+        except Exception:
+            pass
+    add_download_log(f"--- Загрузка отменена пользователем (остановлено процессов: {count}) ---")
+    return f"Отмена загрузки (остановлено процессов: {count})."
 
-# Файловый менеджер
+
+# Модели и реестр загрузок
 def list_model_folders():
     models_root = os.path.join(COMFY_DIR, "models")
     if not os.path.exists(models_root):
         return []
-    folders = [f for f in os.listdir(models_root) if os.path.isdir(os.path.join(models_root, f))]
-    return sorted(folders)
-
-
+    return sorted(f for f in os.listdir(models_root) if os.path.isdir(os.path.join(models_root, f)))
 
 
 MODEL_REGISTRY_PATH = os.path.join(COMFY_DIR, "models", ".download-registry.sqlite3")
@@ -1214,10 +1065,6 @@ def resolve_model_inventory_path(relative_path):
     return target_path, normalized
 
 
-
-
-
-
 def remove_registry_record(relative_path):
     with open_model_registry() as connection:
         connection.execute("DELETE FROM downloads WHERE path = ?", (relative_path,))
@@ -1244,93 +1091,61 @@ def remove_huggingface_repo_cache(source_url):
     return False
 
 
-
-
-
-# --- Вкладка "Мои загрузки" -------------------------------------------------
-
-
-
-
-
-
-
-
-
-# Полный файловый менеджер для Gradio Control Panel.
+# Workspace / Архивы / Output helpers
 def normalize_workspace_path(path):
     raw_path = (path or "").strip()
     if raw_path in ("", ".", "/"):
         return ""
     if os.path.isabs(raw_path):
-        raw_path = os.path.relpath(raw_path, FILE_MANAGER_ROOT)
+        root_real = os.path.realpath(FILE_MANAGER_ROOT)
+        candidate = os.path.realpath(raw_path)
+        if candidate == root_real:
+            return ""
+        if candidate.startswith(root_real + os.sep):
+            return os.path.relpath(candidate, root_real)
+        raise ValueError("Путь вне /workspace запрещен")
     normalized = os.path.normpath(raw_path)
-    if normalized == ".":
-        return ""
-    if normalized == ".." or normalized.startswith(f"..{os.sep}") or os.path.isabs(normalized):
-        raise ValueError("Путь вне /workspace запрещен.")
-    return normalized
+    return "" if normalized == "." else normalized
+
 
 def resolve_workspace_path(path):
     relative_path = normalize_workspace_path(path)
-    absolute_path = os.path.abspath(os.path.join(FILE_MANAGER_ROOT, relative_path))
     root_real = os.path.realpath(FILE_MANAGER_ROOT)
-    target_real = os.path.realpath(absolute_path)
-    if target_real != root_real and not target_real.startswith(root_real + os.sep):
-        raise ValueError("Путь вне /workspace запрещен.")
-    return absolute_path, relative_path
+    target = os.path.realpath(os.path.join(root_real, relative_path))
+    if target != root_real and not target.startswith(root_real + os.sep):
+        raise ValueError("Путь вне /workspace запрещен")
+    return target, relative_path
+
 
 def format_file_size(size_bytes):
-    value = float(size_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
-        value /= 1024
+    return panel_utils.format_size(size_bytes)
+
 
 def list_workspace_files(path):
-    try:
-        absolute_path, relative_path = resolve_workspace_path(path)
-        if not os.path.isdir(absolute_path):
-            return relative_path, [], "Это не папка."
+    absolute_path, relative_path = resolve_workspace_path(path)
+    if not os.path.isdir(absolute_path):
+        raise ValueError("Указанный путь не является папкой")
 
-        rows = []
-        for entry in os.scandir(absolute_path):
-            try:
-                stat = entry.stat(follow_symlinks=False)
-                is_dir = entry.is_dir(follow_symlinks=False)
-                entry_type = "Папка" if is_dir else "Файл"
-                if entry.is_symlink():
-                    entry_type = "Ссылка"
-                size = "-" if is_dir else format_file_size(stat.st_size)
-                modified = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime))
-                rows.append([entry.name, entry_type, size, modified])
-            except OSError as exc:
-                rows.append([entry.name, "Ошибка", str(exc), ""])
-
-        rows.sort(key=lambda row: (row[1] != "Папка", row[0].lower()))
-        display_path = f"/workspace/{relative_path}".rstrip("/")
-        return relative_path, rows, f"Открыто: {display_path or '/workspace'}"
-    except Exception as exc:
-        return path or "", [], f"Ошибка: {exc}"
-
-
-
-def table_cell_value(table_data, row_index, column_index=0):
-    """Read a Dataframe cell for both Gradio array and pandas payloads."""
-    try:
-        if hasattr(table_data, "iloc"):
-            value = table_data.iloc[row_index, column_index]
-        elif isinstance(table_data, dict) and "data" in table_data:
-            value = table_data["data"][row_index][column_index]
-        else:
-            value = table_data[row_index][column_index]
-        return "" if value is None else str(value)
-    except (IndexError, KeyError, TypeError, AttributeError):
-        return ""
-
-
-
-
+    entries = []
+    for entry in os.scandir(absolute_path):
+        try:
+            stat = entry.stat(follow_symlinks=False)
+            is_dir = entry.is_dir(follow_symlinks=False)
+            entry_type = "Папка" if is_dir else ("Ссылка" if entry.is_symlink() else "Файл")
+            ext = os.path.splitext(entry.name)[1].lower()
+            entries.append({
+                "name": entry.name,
+                "type": entry_type,
+                "is_dir": is_dir,
+                "size_bytes": 0 if is_dir else stat.st_size,
+                "size_str": "-" if is_dir else format_file_size(stat.st_size),
+                "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime)),
+                "editable": (not is_dir) and (ext in panel_utils.EDITABLE_TEXT_EXTENSIONS) and (stat.st_size <= panel_utils.MAX_EDITABLE_BYTES),
+            })
+        except OSError:
+            continue
+    entries.sort(key=lambda item: (not item["is_dir"], item["name"].lower()))
+    return relative_path, entries
 
 
 STORED_ZIP_EXTENSIONS = {
@@ -1341,7 +1156,6 @@ STORED_ZIP_EXTENSIONS = {
 
 
 def cleanup_old_download_artifacts():
-    """Remove completed artifacts from previous sessions after a configurable TTL."""
     try:
         ttl_hours = max(1, int(os.environ.get("COMFY_DOWNLOAD_TTL_HOURS", "24")))
     except ValueError:
@@ -1364,6 +1178,7 @@ cleanup_old_download_artifacts()
 def update_archive_job(job_name, message):
     with archive_job_lock:
         archive_jobs[job_name]["message"] = message
+    _notify_sse("archives")
 
 
 def format_elapsed_time(seconds):
@@ -1377,45 +1192,47 @@ def format_elapsed_time(seconds):
     return f"{seconds}с"
 
 
-def get_archive_job_result(job_name):
+def get_archive_job_info(job_name):
     with archive_job_lock:
         job = dict(archive_jobs[job_name])
-    if job["state"] == "ready" and job["path"] and os.path.isfile(job["path"]):
-        return job["path"], job["message"]
+    ready = bool(job["state"] == "ready" and job["path"] and os.path.isfile(job["path"]))
+    msg = job["message"]
     if job["state"] == "running":
-        elapsed = format_elapsed_time(time.time() - job["started"])
-        return None, f"{job['message']} Прошло: {elapsed}."
-    return None, job["message"]
+        msg = f"{msg} ({format_elapsed_time(time.time() - job['started'])})"
+    return {
+        "state": job["state"],
+        "ready": ready,
+        "message": msg,
+        "download_url": f"/api/archives/download/{job_name}" if ready else None,
+        "filename": os.path.basename(job["path"]) if ready else None,
+    }
 
 
 def start_archive_job(job_name, initial_message, worker):
     with archive_job_lock:
         if any(job["state"] == "running" for job in archive_jobs.values()):
-            return None, "Другая подготовка файла уже выполняется. Дождитесь завершения."
+            return False, "Другая подготовка архива уже выполняется. Дождитесь завершения."
         archive_jobs[job_name] = {
             "state": "running",
             "path": None,
             "message": initial_message,
             "started": time.time(),
         }
+    _notify_sse("archives")
 
     def run_worker():
         try:
-            result_path, ready_message = worker(
-                lambda message: update_archive_job(job_name, message)
-            )
+            result_path, ready_message = worker(lambda msg: update_archive_job(job_name, msg))
             with archive_job_lock:
-                archive_jobs[job_name].update(
-                    state="ready", path=result_path, message=ready_message
-                )
+                archive_jobs[job_name].update(state="ready", path=result_path, message=ready_message)
+            _notify_sse("archives")
         except Exception as exc:
             with archive_job_lock:
-                archive_jobs[job_name].update(
-                    state="error", path=None, message=f"Ошибка подготовки: {exc}"
-                )
+                archive_jobs[job_name].update(state="error", path=None, message=f"Ошибка подготовки: {exc}")
+            _notify_sse("archives")
 
     threading.Thread(target=run_worker, daemon=True).start()
-    return None, initial_message
+    return True, initial_message
 
 
 def make_download_path(base_name, suffix=""):
@@ -1447,23 +1264,15 @@ def make_zip_from_folder(folder_path, progress):
     progress(f"Подготовка ZIP: {len(files)} файлов, {format_file_size(total_size)}.")
     try:
         with zipfile.ZipFile(
-            partial_path,
-            "w",
-            compression=zipfile.ZIP_DEFLATED,
-            compresslevel=1,
-            allowZip64=True,
+            partial_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True,
         ) as archive:
-            for full_path, archive_name, file_size in files:
+            for full_path, archive_name, _ in files:
                 info = zipfile.ZipInfo.from_file(full_path, arcname=archive_name)
                 extension = os.path.splitext(full_path)[1].lower()
                 info.compress_type = (
-                    zipfile.ZIP_STORED
-                    if extension in STORED_ZIP_EXTENSIONS
-                    else zipfile.ZIP_DEFLATED
+                    zipfile.ZIP_STORED if extension in STORED_ZIP_EXTENSIONS else zipfile.ZIP_DEFLATED
                 )
-                with open(full_path, "rb") as source, archive.open(
-                    info, "w", force_zip64=True
-                ) as destination:
+                with open(full_path, "rb") as source, archive.open(info, "w", force_zip64=True) as destination:
                     while True:
                         chunk = source.read(8 * 1024 * 1024)
                         if not chunk:
@@ -1472,11 +1281,8 @@ def make_zip_from_folder(folder_path, progress):
                         processed += len(chunk)
                         now = time.monotonic()
                         if now - last_update >= 1:
-                            percent = processed / total_size * 100 if total_size else 100
-                            progress(
-                                f"ZIP: {percent:.1f}% "
-                                f"({format_file_size(processed)} / {format_file_size(total_size)})."
-                            )
+                            pct = processed / total_size * 100 if total_size else 100
+                            progress(f"ZIP: {pct:.1f}% ({format_file_size(processed)} / {format_file_size(total_size)})")
                             last_update = now
         os.replace(partial_path, archive_path)
     except Exception:
@@ -1488,62 +1294,9 @@ def make_zip_from_folder(folder_path, progress):
     return archive_path
 
 
-def prepare_single_file(source_path, progress):
-    destination = make_download_path(os.path.basename(source_path))
-    partial_path = f"{destination}.part"
-    file_size = os.path.getsize(source_path)
-    progress(f"Подготовка файла: {format_file_size(file_size)}.")
-    try:
-        os.link(source_path, partial_path)
-    except OSError:
-        copied = 0
-        last_update = 0.0
-        with open(source_path, "rb") as source, open(partial_path, "wb") as output:
-            while True:
-                chunk = source.read(8 * 1024 * 1024)
-                if not chunk:
-                    break
-                output.write(chunk)
-                copied += len(chunk)
-                now = time.monotonic()
-                if now - last_update >= 1:
-                    percent = copied / file_size * 100 if file_size else 100
-                    progress(f"Копирование: {percent:.1f}%.")
-                    last_update = now
-        shutil.copystat(source_path, partial_path)
-    os.replace(partial_path, destination)
-    return destination
-
-
-
-
-def workspace_download_selected(path, selected_name):
-    if not selected_name:
-        return None, "Не выбран файл или папка."
-    try:
-        _, relative_path = resolve_workspace_path(path)
-        target_path, _ = resolve_workspace_path(os.path.join(relative_path, selected_name))
-        if os.path.isdir(target_path):
-            def worker(progress):
-                archive_path = make_zip_from_folder(target_path, progress)
-                return archive_path, f"✅ Папка упакована: {selected_name}"
-        elif os.path.isfile(target_path):
-            def worker(progress):
-                download_path = prepare_single_file(target_path, progress)
-                return download_path, f"✅ Файл готов: {selected_name}"
-        else:
-            return None, "Можно скачать только файл или папку."
-        return start_archive_job(
-            "workspace", f"⏳ Подготавливаем {selected_name} в фоне.", worker
-        )
-    except Exception as exc:
-        return None, f"Ошибка: {exc}"
-
-
 OUTPUT_IMAGE_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 OUTPUT_VIDEO_EXTENSIONS = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
 OUTPUT_AUDIO_EXTENSIONS = {".flac", ".m4a", ".mp3", ".ogg", ".wav"}
-OUTPUT_TEXT_EXTENSIONS = {".csv", ".json", ".log", ".md", ".txt", ".yaml", ".yml"}
 
 
 def resolve_output_path(relative_path):
@@ -1559,152 +1312,172 @@ def resolve_output_path(relative_path):
     return target_path, normalized
 
 
-def output_file_kind(path):
-    extension = os.path.splitext(path)[1].lower()
-    if extension in OUTPUT_IMAGE_EXTENSIONS:
-        return "Изображение"
-    if extension in OUTPUT_VIDEO_EXTENSIONS:
-        return "Видео"
-    if extension in OUTPUT_AUDIO_EXTENSIONS:
-        return "Аудио"
-    if extension in OUTPUT_TEXT_EXTENSIONS:
-        return "Текст"
-    return "Файл"
+def _collect_output_entries():
+    images, videos = [], []
+    if not os.path.isdir(OUTPUT_DIR):
+        return images, videos
+    for root, _, files in os.walk(OUTPUT_DIR):
+        for file_name in files:
+            full_path = os.path.join(root, file_name)
+            if os.path.islink(full_path) or not os.path.isfile(full_path):
+                continue
+            ext = os.path.splitext(file_name)[1].lower()
+            try:
+                stat = os.stat(full_path)
+            except OSError:
+                continue
+            rel = os.path.relpath(full_path, OUTPUT_DIR)
+            entry = (full_path, rel, stat.st_size, stat.st_mtime)
+            if ext in OUTPUT_IMAGE_EXTENSIONS:
+                images.append(entry)
+            elif ext in OUTPUT_VIDEO_EXTENSIONS:
+                videos.append(entry)
+    images.sort(key=lambda item: (-item[3], item[1].lower()))
+    videos.sort(key=lambda item: (-item[3], item[1].lower()))
+    return images, videos
 
 
+def _collect_model_records():
+    models_root = os.path.join(COMFY_DIR, "models")
+    registry = read_model_registry()
+    records = {}
+    if os.path.isdir(models_root):
+        for root, _, files in os.walk(models_root):
+            for file_name in files:
+                if os.path.splitext(file_name)[1].lower() not in MODEL_FILE_EXTENSIONS:
+                    continue
+                full_path = os.path.join(root, file_name)
+                if os.path.islink(full_path) or not os.path.isfile(full_path):
+                    continue
+                rel = os.path.relpath(full_path, models_root)
+                folder = rel.split(os.sep, 1)[0] if os.sep in rel else "."
+                try:
+                    stat = os.stat(full_path)
+                except OSError:
+                    continue
+                rec = registry.get(rel)
+                records[rel] = {
+                    "path": rel,
+                    "folder": folder,
+                    "status": "Загрузчик" if rec else "Найден на диске",
+                    "size_bytes": stat.st_size,
+                    "size_str": format_file_size(stat.st_size),
+                    "source": rec["source_url"] if rec else "—",
+                    "date": rec["downloaded_at"] if rec else time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime)),
+                    "sort_mtime": stat.st_mtime,
+                }
+    for rel, rec in registry.items():
+        if rel not in records:
+            folder = rel.split(os.sep, 1)[0] if os.sep in rel else "."
+            records[rel] = {
+                "path": rel,
+                "folder": folder,
+                "status": "Отсутствует",
+                "size_bytes": rec.get("size_bytes", 0),
+                "size_str": format_file_size(rec.get("size_bytes", 0)),
+                "source": rec.get("source_url", "—"),
+                "date": rec.get("downloaded_at", ""),
+                "sort_mtime": 0.0,
+            }
+    return list(records.values())
 
 
+def _get_cache_targets():
+    hf_home = os.environ.get("HF_HOME", os.path.join(FILE_MANAGER_ROOT, ".cache", "huggingface"))
+    return [
+        ("Hugging Face Hub cache", os.environ.get("HF_HUB_CACHE", os.path.join(hf_home, "hub"))),
+        ("HF Xet cache", os.environ.get("HF_XET_CACHE", os.path.join(hf_home, "xet"))),
+        ("PyTorch cache", os.environ.get("TORCH_HOME", os.path.join(FILE_MANAGER_ROOT, ".cache", "torch"))),
+        ("Временные ZIP-архивы панели", FILE_DOWNLOAD_DIR),
+    ]
 
 
+# Шаблоны (официальные ComfyUI + SQLite)
+_template_catalog_lock = threading.Lock()
+_template_catalog_cache = None
 
 
+def _resolve_templates_db_path():
+    override = os.environ.get("COMFY_TEMPLATES_DB")
+    if override and os.path.isfile(override):
+        return override
+    for candidate in (
+        os.path.join(BASE_DIR, "templates_models.db"),
+        os.path.join(BASE_DIR, "faq", "templates_models.db"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
-def normalize_uploaded_files(uploaded_files):
-    if uploaded_files is None:
-        return []
-    if not isinstance(uploaded_files, list):
-        uploaded_files = [uploaded_files]
-    paths = []
-    for item in uploaded_files:
-        if isinstance(item, str):
-            paths.append(item)
-        elif hasattr(item, "name"):
-            paths.append(item.name)
-    return [path for path in paths if path]
+def _get_template_catalog(force_reload=False):
+    global _template_catalog_cache
+    with _template_catalog_lock:
+        if _template_catalog_cache is not None and not force_reload:
+            return _template_catalog_cache
+        official = template_browser.load_official_templates(lang="ru")
+        sqlite_items = template_browser.load_sqlite_templates(_resolve_templates_db_path())
+        combined = official + sqlite_items
+        _template_catalog_cache = {item["key"]: item for item in combined}
+        return _template_catalog_cache
 
-def workspace_upload_files(path, uploaded_files):
+
+def _run_template_models_download(missing_models, parallel_count):
+    env, hf_token, civitai_token = build_downloader_env()
+    total = len(missing_models)
+    workers = max(1, min(int(parallel_count), 4, total))
+    set_download_progress(
+        active=True, mode="batch", started=time.time(),
+        total=total, completed=0, failed=0,
+        last_line=f"Загрузка моделей шаблона ({total} шт., потоков: {workers})...",
+    )
+    init_download_items([
+        {
+            "id": f"tpl-{idx}",
+            "name": m["name"],
+            "folder": m["directory"],
+            "url": m["url"],
+            "status": "queued",
+            "percent": 0.0,
+        }
+        for idx, m in enumerate(missing_models, start=1)
+    ])
+    add_download_log(f"\n=== Загрузка моделей шаблона: {total} файлов (потоков: {workers}) ===")
+    add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
+    add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
+
+    def _dl_one(idx, model):
+        if download_cancelled:
+            update_download_item(f"tpl-{idx}", status="cancelled")
+            return False
+        cmd = [
+            "bash", DOWNLOADER_SCRIPT,
+            "--download", model["url"],
+            "--folder", model["directory"],
+            "--filename", model["name"],
+            "--yes",
+        ]
+        add_download_log(f"[{idx}/{total}] models/{model['directory']}/{model['name']}")
+        rc = stream_download_process(cmd, dict(env), log_prefix=f"[{idx}/{total}] ", item_id=f"tpl-{idx}")
+        with _dl_progress_lock:
+            if rc == 0:
+                _dl_progress["completed"] += 1
+            else:
+                _dl_progress["failed"] += 1
+        return rc == 0
+
     try:
-        destination_dir, relative_path = resolve_workspace_path(path)
-        if not os.path.isdir(destination_dir):
-            return "Текущий путь не является папкой.", list_workspace_files(relative_path)[1]
-        source_paths = normalize_uploaded_files(uploaded_files)
-        if not source_paths:
-            return "Файлы не выбраны.", list_workspace_files(relative_path)[1]
-
-        copied = 0
-        for source_path in source_paths:
-            file_name = os.path.basename(source_path)
-            if file_name:
-                shutil.copy2(source_path, os.path.join(destination_dir, file_name))
-                copied += 1
-        return f"Загружено файлов: {copied}", list_workspace_files(relative_path)[1]
-    except Exception as exc:
-        return f"Ошибка: {exc}", []
-
-def workspace_create_folder(path, folder_name):
-    try:
-        current_dir, relative_path = resolve_workspace_path(path)
-        clean_name = os.path.basename((folder_name or "").strip())
-        if not clean_name or clean_name in (".", ".."):
-            return "Введите имя папки.", list_workspace_files(relative_path)[1]
-        os.makedirs(os.path.join(current_dir, clean_name), exist_ok=True)
-        return f"Папка создана: {clean_name}", list_workspace_files(relative_path)[1]
-    except Exception as exc:
-        return f"Ошибка: {exc}", []
-
-def workspace_delete_selected(path, selected_name):
-    if not selected_name:
-        return "Не выбран файл или папка.", list_workspace_files(path)[1], ""
-    try:
-        _, relative_path = resolve_workspace_path(path)
-        target_path, _ = resolve_workspace_path(os.path.join(relative_path, selected_name))
-        if os.path.isdir(target_path):
-            shutil.rmtree(target_path)
-        else:
-            os.remove(target_path)
-        return f"Удалено: {selected_name}", list_workspace_files(relative_path)[1], ""
-    except Exception as exc:
-        return f"Ошибка: {exc}", [], selected_name
-
-def run_workspace_command(path, command):
-    if not (command or "").strip():
-        return "Введите команду."
-    try:
-        working_dir, _ = resolve_workspace_path(path)
-        if not os.path.isdir(working_dir):
-            return "Рабочая папка не найдена."
-        completed = subprocess.run(
-            command,
-            cwd=working_dir,
-            shell=True,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=120,
-        )
-        output = completed.stdout or ""
-        if len(output) > 20000:
-            output = output[-20000:]
-        return f"$ {command}\n[exit {completed.returncode}]\n{output}"
-    except subprocess.TimeoutExpired as exc:
-        output = exc.stdout or ""
-        return f"$ {command}\n[timeout]\n{output}"
-    except Exception as exc:
-        return f"Ошибка: {exc}"
-
-
-# Отдельный загрузчик передает большие файлы маленькими запросами. Это обходит
-# разрывы соединения RunPod Proxy при обычной multipart-загрузке целого видео.
-@asynccontextmanager
-async def panel_lifespan(app):
-    try:
-        yield
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_dl_one, idx, m) for idx, m in enumerate(missing_models, start=1)]
+            for f in futures:
+                f.result()
+        add_download_log("=== Загрузка моделей шаблона завершена ===")
     finally:
-        if batch_runner.is_running():
-            batch_runner.stop(interrupt_server=False)
-        # Uvicorn handles SIGTERM; also stop ComfyUI's separate process group.
-        if comfy_process is not None:
-            stop_comfy()
+        reset_download_progress()
+        download_job_lock.release()
 
 
-panel_app = FastAPI(lifespan=panel_lifespan)
-
-TEMPLATE_EXPORT_DIR = os.environ.get(
-    "COMFY_TEMPLATE_EXPORT_DIR", os.path.join(COMFY_DIR, "template_apis")
-)
-
-
-def verify_template_api_auth(request: Request):
-    """FastAPI routes bypass Gradio auth, so protect them explicitly."""
-    header = request.headers.get("authorization", "")
-    try:
-        scheme, encoded = header.split(" ", 1)
-        credentials = base64.b64decode(encoded, validate=True).decode("utf-8")
-        username, password = credentials.split(":", 1)
-    except (ValueError, UnicodeDecodeError, binascii.Error):
-        username = password = scheme = ""
-    expected_user = os.environ.get("PANEL_USER", "")
-    expected_pass = os.environ.get("PANEL_PASS", "")
-    if (scheme.lower() != "basic" or not expected_user or not expected_pass
-            or not secrets.compare_digest(username, expected_user)
-            or not secrets.compare_digest(password, expected_pass)):
-        raise HTTPException(
-            status_code=401, detail="Требуется авторизация панели",
-            headers={"WWW-Authenticate": 'Basic realm="Comfy template APIs"'},
-        )
-
-
+# Batch workflow helpers
 def read_template_manifest():
     manifest_path = os.path.join(TEMPLATE_EXPORT_DIR, "manifest.json")
     if not os.path.isfile(manifest_path):
@@ -1739,23 +1512,23 @@ def template_status(template, available_nodes):
     }
 
 
-def list_batch_workflow_choices():
-    """Return dropdown choices (label, path) for exported template APIs and local workflows."""
-    choices = []
+def list_batch_workflow_items():
+    items = []
     seen_paths = set()
     for item in read_template_manifest():
         api_path = item.get("api_json")
         if api_path and os.path.isfile(api_path):
-            real_path = os.path.realpath(api_path)
-            seen_paths.add(real_path)
+            seen_paths.add(os.path.realpath(api_path))
             missing = [
                 rel for rel in item.get("models", [])
                 if not os.path.isfile(os.path.join(COMFY_DIR, rel))
                 or os.path.getsize(os.path.join(COMFY_DIR, rel)) == 0
             ]
-            badge = "🟢" if not missing else f"⏳ (ждём {len(missing)} мод.)"
-            label = f"{badge} Шаблон #{item['id']}: {item.get('name', '')}"
-            choices.append((label, api_path))
+            items.append({
+                "label": f"{'🟢' if not missing else '⏳'} Шаблон #{item['id']}: {item.get('name', '')}",
+                "path": api_path,
+                "ready": not missing,
+            })
 
     extra_dirs = [
         TEMPLATE_EXPORT_DIR,
@@ -1771,150 +1544,552 @@ def list_batch_workflow_choices():
             real_path = os.path.realpath(full_path)
             if os.path.isfile(full_path) and real_path not in seen_paths:
                 seen_paths.add(real_path)
-                choices.append((f"📄 {name}", full_path))
-    return choices
+                items.append({"label": f"📄 {name}", "path": full_path, "ready": True})
+    return items
 
 
 def _load_batch_workflow_dict(wf_data, source_label):
     if not isinstance(wf_data, dict) or not wf_data:
-        return (
-            gr.update(choices=[], value=None),
-            "",
-            "⚠️ JSON не похож на ComfyUI API Workflow (ожидается объект узлов).",
-        )
+        raise ValueError("JSON не похож на ComfyUI API Workflow (ожидается объект узлов).")
     if "nodes" in wf_data and "links" in wf_data:
-        return (
-            gr.update(choices=[], value=None),
-            "",
-            "⚠️ Загружен визуальный workflow, а нужен **API Format** (`Save (API Format)` или шаблон из `template_apis`).",
-        )
+        raise ValueError("Загружен визуальный workflow, а нужен API Format (Export API или шаблон из template_apis).")
     nodes = batch_engine.detect_prompt_nodes(wf_data)
     with _batch_workflow_lock:
         _batch_loaded_workflow.clear()
         _batch_loaded_workflow.update(wf_data)
-
-    choices = [(item["label"], item["value"]) for item in nodes]
-    default_value = choices[0][1] if choices else None
     model_name = batch_engine.extract_model_name(wf_data) or ""
     suggested_prefix = batch_engine.sanitize_folder_name(model_name) if model_name else ""
-    if not nodes:
-        status = f"⚠️ Загружен `{source_label}`, но текстовые поля промпта не найдены."
-    else:
-        status = (
-            f"✅ Загружен `{source_label}` ({len(wf_data)} узлов, "
-            f"найдено текстовых полей: {len(nodes)})."
+    return {
+        "nodes": nodes,
+        "default_node": nodes[0]["value"] if nodes else None,
+        "prefix": suggested_prefix,
+        "model_name": model_name,
+        "node_count": len(wf_data),
+        "status": (
+            f"Загружен {source_label} ({len(wf_data)} узлов, найдено текстовых полей: {len(nodes)})"
+            if nodes else f"Загружен {source_label}, но текстовые поля промпта не найдены."
+        ),
+    }
+
+
+# FastAPI lifecycle & app
+@asynccontextmanager
+async def panel_lifespan(app):
+    try:
+        yield
+    finally:
+        if batch_runner.is_running():
+            batch_runner.stop(interrupt_server=False)
+        if comfy_process is not None:
+            stop_comfy()
+
+
+panel_app = FastAPI(title="ComfyUI Runpod Control Panel", lifespan=panel_lifespan)
+
+TEMPLATE_EXPORT_DIR = os.environ.get(
+    "COMFY_TEMPLATE_EXPORT_DIR", os.path.join(COMFY_DIR, "template_apis")
+)
+
+
+# Authentication (HMAC Session Cookie + HTTP Basic Auth)
+def _sign_session(username: str) -> str:
+    exp = int(time.time()) + SESSION_TTL_SECONDS
+    payload = f"{username}:{exp}".encode("utf-8")
+    sig = hmac.new(SESSION_SECRET, payload, hashlib.sha256).hexdigest()
+    token = base64.urlsafe_b64encode(f"{username}:{exp}:{sig}".encode("utf-8")).decode("ascii")
+    return token
+
+
+def _verify_session(cookie_value: str):
+    if not cookie_value:
+        return None
+    try:
+        decoded = base64.urlsafe_b64decode(cookie_value.encode("ascii")).decode("utf-8")
+        username, exp_str, sig = decoded.rsplit(":", 2)
+        if int(exp_str) < int(time.time()):
+            return None
+        expected_user = os.environ.get("PANEL_USER", "").strip()
+        if not expected_user or not secrets.compare_digest(username, expected_user):
+            return None
+        expected_sig = hmac.new(
+            SESSION_SECRET, f"{username}:{exp_str}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if secrets.compare_digest(sig, expected_sig):
+            return username
+    except Exception:
+        return None
+    return None
+
+
+def _check_basic_auth(request: Request):
+    header = request.headers.get("authorization", "")
+    try:
+        scheme, encoded = header.split(" ", 1)
+        credentials = base64.b64decode(encoded, validate=True).decode("utf-8")
+        username, password = credentials.split(":", 1)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return None
+    expected_user = os.environ.get("PANEL_USER", "").strip()
+    expected_pass = os.environ.get("PANEL_PASS", "")
+    if (
+        scheme.lower() == "basic"
+        and expected_user
+        and expected_pass
+        and secrets.compare_digest(username, expected_user)
+        and secrets.compare_digest(password, expected_pass)
+    ):
+        return username
+    return None
+
+
+def get_authenticated_user(request: Request):
+    user = _verify_session(request.cookies.get(SESSION_COOKIE_NAME, ""))
+    if user:
+        return user
+    return _check_basic_auth(request)
+
+
+def verify_panel_auth(request: Request):
+    user = get_authenticated_user(request)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Требуется авторизация панели",
+            headers={"WWW-Authenticate": 'Basic realm="ComfyUI Control Panel"'},
         )
-    return gr.update(choices=choices, value=default_value), suggested_prefix, status
+    return user
 
 
-def load_batch_workflow_from_path(wf_path):
+def verify_template_api_auth(request: Request):
+    return verify_panel_auth(request)
+
+
+def verify_chunk_upload_token(request: Request):
+    provided = request.headers.get("x-upload-token", "")
+    if secrets.compare_digest(provided, CHUNK_UPLOAD_TOKEN):
+        return
+    if get_authenticated_user(request):
+        return
+    raise HTTPException(status_code=403, detail="Недействительный токен загрузки")
+
+
+# Static UI & Root
+if os.path.isdir(STATIC_DIR):
+    panel_app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@panel_app.get("/")
+def serve_index():
+    index_path = os.path.join(STATIC_DIR, "index.html")
+    if not os.path.isfile(index_path):
+        raise HTTPException(status_code=404, detail="UI не найден")
+    return FileResponse(index_path)
+
+
+# Auth API
+@panel_app.get("/api/auth/me")
+def api_auth_me(request: Request):
+    user = get_authenticated_user(request)
+    if not user:
+        return {"authenticated": False, "user": None}
+    return {"authenticated": True, "user": user, "chunk_upload_token": CHUNK_UPLOAD_TOKEN}
+
+
+@panel_app.post("/api/auth/login")
+async def api_auth_login(request: Request):
+    payload = await request.json()
+    username = str(payload.get("username", "")).strip()
+    password = str(payload.get("password", ""))
+    expected_user = os.environ.get("PANEL_USER", "").strip()
+    expected_pass = os.environ.get("PANEL_PASS", "")
+    if (
+        not expected_user
+        or not expected_pass
+        or not secrets.compare_digest(username, expected_user)
+        or not secrets.compare_digest(password, expected_pass)
+    ):
+        raise HTTPException(status_code=401, detail="Неверный логин или пароль")
+    response = JSONResponse({"ok": True, "user": username, "chunk_upload_token": CHUNK_UPLOAD_TOKEN})
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=_sign_session(username),
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    return response
+
+
+@panel_app.post("/api/auth/logout")
+def api_auth_logout():
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return response
+
+
+# Overview & ComfyUI Control
+@panel_app.get("/api/overview")
+def api_overview(_user: str = Depends(verify_panel_auth)):
+    status_text, pid_text = get_comfy_status()
+    stats = get_structured_system_stats()
+    snap = batch_runner.snapshot()
+    with _dl_progress_lock:
+        dl = {
+            "active": _dl_progress["active"],
+            "mode": _dl_progress["mode"],
+            "total": _dl_progress["total"],
+            "completed": _dl_progress["completed"],
+            "failed": _dl_progress["failed"],
+            "last_line": _dl_progress["last_line"],
+        }
+    return {
+        "comfy": {
+            "running": "Запущен" in status_text,
+            "external": "извне" in status_text,
+            "status_text": status_text,
+            "pid": pid_text,
+            "default_args": DEFAULT_COMFY_ARGS,
+            "prebuilt": os.environ.get("COMFY_PREBUILT") == "1",
+        },
+        "system": stats,
+        "batch": {
+            "running": snap["running"],
+            "completed": snap["completed"],
+            "total": snap["total"],
+            "summary": snap["summary"],
+        },
+        "downloads": dl,
+        "secrets": get_secret_flags(),
+    }
+
+
+@panel_app.post("/api/comfy/start")
+async def api_comfy_start(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    args = str(body.get("args", DEFAULT_COMFY_ARGS))
+    return {"message": start_comfy(args)}
+
+
+@panel_app.post("/api/comfy/stop")
+def api_comfy_stop(_user: str = Depends(verify_panel_auth)):
+    return {"message": stop_comfy()}
+
+
+@panel_app.post("/api/comfy/restart")
+async def api_comfy_restart(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    args = str(body.get("args", DEFAULT_COMFY_ARGS))
+    return {"message": restart_comfy(args)}
+
+
+@panel_app.post("/api/comfy/free-vram")
+def api_comfy_free_vram(_user: str = Depends(verify_panel_auth)):
+    local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
+    ok, msg = batch_engine.free_comfy_vram(local_url)
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.post("/api/comfy/install")
+def api_comfy_install(_user: str = Depends(verify_panel_auth)):
+    ok, msg = run_installation()
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.get("/api/comfy/logs")
+def api_comfy_logs(lines: int = 120, _user: str = Depends(verify_panel_auth)):
+    return {"logs": read_logs(lines)}
+
+
+# Template Catalog API
+@panel_app.get("/api/templates")
+def api_templates_list(
+    q: str = "",
+    type: str = "Все типы",
+    source: str = "Все источники",
+    hide_cloud: int = 1,
+    sort: str = "📅 Новые сверху (по дате)",
+    page: int = 1,
+    page_size: int = 48,
+    reload: int = 0,
+    _user: str = Depends(verify_panel_auth),
+):
+    catalog = _get_template_catalog(force_reload=bool(reload))
+    all_entries = list(catalog.values())
+    filtered = template_browser.filter_and_sort_templates(
+        all_entries,
+        search_query=q,
+        type_filter=type,
+        source_filter=source,
+        hide_cloud_api=bool(hide_cloud),
+        sort_by=sort,
+    )
+    page = max(1, int(page))
+    page_size = max(12, min(int(page_size), 120))
+    start = (page - 1) * page_size
+    slice_items = filtered[start:start + page_size]
+
+    items = []
+    for item in slice_items:
+        thumb_id = item.get("thumb_id") or ""
+        items.append({
+            "key": item["key"],
+            "short_id": item["short_id"],
+            "title": item["title"],
+            "category": item["category"],
+            "type_code": item["type_code"],
+            "type_label": item["type_label"],
+            "date": item["date"],
+            "tags": item.get("tags", []),
+            "model_labels": item.get("model_labels", []),
+            "source": item["source"],
+            "model_count_hint": item["model_count_hint"],
+            "size_bytes": item.get("size_bytes", 0),
+            "size_str": format_file_size(item["size_bytes"]) if item.get("size_bytes") else "",
+            "usage": item.get("usage", 0),
+            "has_api_json": item.get("has_api_json", False),
+            "thumb_url": f"/api/templates/thumb/{quote(thumb_id, safe='/')}" if item.get("has_thumb") and thumb_id else None,
+        })
+
+    return {
+        "items": items,
+        "total": len(filtered),
+        "all_total": len(all_entries),
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (len(filtered) + page_size - 1) // page_size),
+        "types": template_browser.TYPE_FILTER_CHOICES,
+        "sources": template_browser.SOURCE_FILTER_CHOICES,
+        "sorts": template_browser.SORT_CHOICES,
+    }
+
+
+@panel_app.get("/api/templates/detail")
+def api_template_detail(key: str, _user: str = Depends(verify_panel_auth)):
+    catalog = _get_template_catalog()
+    entry = catalog.get(key)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Шаблон не найден")
+    models = template_browser.resolve_template_models(entry)
+    annotated, present_count = template_browser.check_models_presence(models, COMFY_DIR)
+    thumb_id = entry.get("thumb_id") or ""
+    return {
+        "key": entry["key"],
+        "short_id": entry["short_id"],
+        "db_id": entry.get("db_id"),
+        "title": entry["title"],
+        "category": entry["category"],
+        "type_code": entry["type_code"],
+        "type_label": entry["type_label"],
+        "date": entry["date"],
+        "tags": entry.get("tags", []),
+        "source": entry["source"],
+        "description": entry.get("description", ""),
+        "size_bytes": entry.get("size_bytes", 0),
+        "size_str": format_file_size(entry["size_bytes"]) if entry.get("size_bytes") else "",
+        "usage": entry.get("usage", 0),
+        "has_api_json": entry.get("has_api_json", False),
+        "thumb_url": f"/api/templates/thumb/{quote(thumb_id, safe='/')}" if entry.get("has_thumb") and thumb_id else None,
+        "present_count": present_count,
+        "total_count": len(annotated),
+        "models": [
+            {
+                "id": f"{m['directory']}/{m['name']}",
+                "name": m["name"],
+                "directory": m["directory"],
+                "url": m["url"],
+                "present": m["present"],
+            }
+            for m in annotated
+        ],
+    }
+
+
+@panel_app.get("/api/templates/thumb/{thumb_id:path}")
+def api_template_thumb(thumb_id: str, _user: str = Depends(verify_panel_auth)):
+    resolved = template_browser.resolve_thumbnail_by_id(unquote(thumb_id))
+    if not resolved or not os.path.isfile(resolved):
+        raise HTTPException(status_code=404, detail="Превью не найдено")
+    return FileResponse(resolved, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@panel_app.post("/api/templates/download")
+async def api_template_download(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    key = str(body.get("key", ""))
+    selected_ids = set(body.get("models") or [])
+    parallel = int(body.get("parallel", 2))
+    catalog = _get_template_catalog()
+    entry = catalog.get(key)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Шаблон не найден")
+    models = template_browser.resolve_template_models(entry)
+    if not models:
+        return {"ok": False, "message": "У этого шаблона нет моделей для скачивания."}
+    annotated, _ = template_browser.check_models_presence(models, COMFY_DIR)
+    missing = [
+        m for m in annotated
+        if not m["present"] and (not selected_ids or f"{m['directory']}/{m['name']}" in selected_ids)
+    ]
+    if not missing:
+        return {"ok": False, "message": "Все выбранные модели уже скачаны на диск!"}
+    if not os.path.exists(DOWNLOADER_SCRIPT):
+        return {"ok": False, "message": f"Не найден загрузчик {DOWNLOADER_SCRIPT}"}
+    if not download_job_lock.acquire(blocking=False):
+        return {"ok": False, "message": "Уже выполняется другая загрузка. Дождитесь завершения или отмените её."}
+
+    global download_cancelled
+    with active_download_processes_lock:
+        download_cancelled = False
+    threading.Thread(
+        target=_run_template_models_download,
+        args=(missing, parallel),
+        daemon=True,
+    ).start()
+    return {"ok": True, "message": f"Запущена загрузка {len(missing)} моделей для «{entry['title']}»."}
+
+
+@panel_app.post("/api/templates/save-workflow")
+async def api_template_save_workflow(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    key = str(body.get("key", ""))
+    catalog = _get_template_catalog()
+    entry = catalog.get(key)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Шаблон не найден")
+
+    workflows_dir = os.path.join(COMFY_DIR, "user", "default", "workflows")
+    os.makedirs(workflows_dir, exist_ok=True)
+    if entry.get("workflow_path") and os.path.isfile(entry["workflow_path"]):
+        target_name = os.path.basename(entry["workflow_path"])
+        dest = os.path.join(workflows_dir, target_name)
+        shutil.copy2(entry["workflow_path"], dest)
+        return {"ok": True, "message": f"Workflow сохранён: user/default/workflows/{target_name}"}
+
+    if entry.get("db_id") is not None:
+        helper = os.path.join(BASE_DIR, "comfy_template_startup.py")
+        completed = subprocess.run(
+            [sys.executable, helper, "prepare", "--templates", str(entry["db_id"])],
+            capture_output=True, text=True, check=False, env=os.environ.copy(),
+        )
+        if completed.returncode != 0:
+            return {"ok": False, "message": completed.stderr or completed.stdout}
+        wf_src = os.path.join(TEMPLATE_EXPORT_DIR, f"{entry['db_id']}.workflow.json")
+        if os.path.isfile(wf_src):
+            safe_name = batch_engine.sanitize_folder_name(entry["title"]) + ".json"
+            shutil.copy2(wf_src, os.path.join(workflows_dir, safe_name))
+        api_path = os.path.join(TEMPLATE_EXPORT_DIR, f"{entry['db_id']}.api.json")
+        return {
+            "ok": True,
+            "api_path": api_path if os.path.isfile(api_path) else None,
+            "message": f"Экспортирован API JSON template_apis/{entry['db_id']}.api.json и сохранён workflow в ComfyUI.",
+        }
+    return {"ok": False, "message": "Файл workflow для этого шаблона недоступен."}
+
+
+# Global Downloads API
+@panel_app.get("/api/downloads/status")
+def api_downloads_status(_user: str = Depends(verify_panel_auth)):
+    with _dl_progress_lock:
+        state = {
+            "active": _dl_progress["active"],
+            "mode": _dl_progress["mode"],
+            "started": _dl_progress["started"],
+            "elapsed": format_elapsed_time(time.time() - _dl_progress["started"]) if _dl_progress["active"] and _dl_progress["started"] else "",
+            "total": _dl_progress["total"],
+            "completed": _dl_progress["completed"],
+            "failed": _dl_progress["failed"],
+            "last_line": _dl_progress["last_line"],
+            "items": [dict(item) for item in _dl_progress["items"]],
+        }
+    state["logs"] = get_download_logs()
+    return state
+
+
+@panel_app.post("/api/downloads/url")
+async def api_downloads_url(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    ok, msg = run_download_model(body.get("url", ""), body.get("folder", ""), body.get("filename", ""))
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.post("/api/downloads/batch-text")
+async def api_downloads_batch_text(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    ok, msg = run_download_batch_text(body.get("text", ""), body.get("parallel", 2))
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.post("/api/downloads/cancel")
+def api_downloads_cancel(_user: str = Depends(verify_panel_auth)):
+    return {"ok": True, "message": cancel_download()}
+
+
+# Batch API
+@panel_app.get("/api/batch/workflows")
+def api_batch_workflows(_user: str = Depends(verify_panel_auth)):
+    return {"items": list_batch_workflow_items()}
+
+
+@panel_app.post("/api/batch/load-path")
+async def api_batch_load_path(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    wf_path = str(body.get("path", ""))
     if not wf_path or not os.path.isfile(wf_path):
-        return gr.update(choices=[], value=None), "", "Выберите workflow из списка или загрузите API JSON файл."
+        raise HTTPException(status_code=404, detail="Файл workflow не найден")
     try:
         with open(wf_path, encoding="utf-8") as stream:
             data = json.load(stream)
+        return _load_batch_workflow_dict(data, os.path.basename(wf_path))
     except (OSError, ValueError) as exc:
-        return gr.update(choices=[], value=None), "", f"❌ Ошибка чтения JSON: {exc}"
-    return _load_batch_workflow_dict(data, os.path.basename(wf_path))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def load_batch_workflow_from_upload(uploaded_file):
-    if not uploaded_file:
-        return gr.update(), gr.update(), "Файл не выбран."
-    path = uploaded_file if isinstance(uploaded_file, str) else getattr(uploaded_file, "name", "")
-    return load_batch_workflow_from_path(path)
-
-
-def refresh_batch_workflows():
-    choices = list_batch_workflow_choices()
-    default_val = choices[0][1] if choices else None
-    node_upd, prefix, status = load_batch_workflow_from_path(default_val)
-    return gr.update(choices=choices, value=default_val), node_upd, prefix, status
-
-
-def load_batch_prompts_file(uploaded_file):
-    if not uploaded_file:
-        return gr.update(), "Файл промптов не выбран."
-    path = uploaded_file if isinstance(uploaded_file, str) else getattr(uploaded_file, "name", "")
+@panel_app.post("/api/batch/load-json")
+async def api_batch_load_json(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    name = str(body.get("name", "uploaded.json"))
+    data = body.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Некорректный JSON: {exc}") from exc
     try:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            text = stream.read()
-    except OSError as exc:
-        return gr.update(), f"❌ Не удалось прочитать файл: {exc}"
-    count = len(batch_engine.parse_prompts_text(text))
-    return text, f"✅ Загружено промптов из `{os.path.basename(path)}`: **{count}**"
+        return _load_batch_workflow_dict(data, name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def get_batch_progress_html(snap=None):
-    if snap is None:
-        snap = batch_runner.snapshot()
-    style_base = (
-        "padding:12px;border-radius:8px;"
-        "background:var(--background-fill-secondary);"
-        "border:1px solid var(--border-color-primary)"
-    )
-    total = snap["total"]
-    done = snap["completed"]
-    pct = (done / total * 100.0) if total > 0 else 0.0
-    if snap["running"]:
-        dot_color = "#22c55e"
-        elapsed = format_elapsed_time(time.time() - snap["started_at"]) if snap["started_at"] else "0с"
-    elif total > 0:
-        dot_color = "#f59e0b" if snap["failed"] else "#3b82f6"
-        elapsed = (
-            format_elapsed_time(snap["finished_at"] - snap["started_at"])
-            if snap["finished_at"] and snap["started_at"] else "0с"
-        )
-    else:
-        dot_color = "#6b7280"
-        elapsed = ""
-
-    summary_html = _escape_html(snap["summary"])
-    elapsed_html = (
-        f'<span style="margin-left:auto;color:var(--body-text-color-subdued)">⏱ {elapsed}</span>'
-        if elapsed else ""
-    )
-    bar = (
-        '<div style="width:100%;height:8px;background:var(--border-color-primary);'
-        'border-radius:4px;overflow:hidden;margin-top:8px">'
-        f'<div style="width:{pct:.1f}%;height:100%;'
-        'background:linear-gradient(90deg,#f97316,#22c55e);border-radius:4px;'
-        'transition:width .4s ease"></div></div>'
-    ) if total > 0 else ""
-
-    return (
-        f'<div style="{style_base}">'
-        '<div style="display:flex;align-items:center;gap:8px">'
-        f'<div style="width:12px;height:12px;border-radius:50%;background:{dot_color}"></div>'
-        f'<strong>{summary_html}</strong>'
-        f'{elapsed_html}</div>{bar}</div>'
-    )
-
-
-def free_comfy_vram_from_panel():
-    local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
-    _, msg = batch_engine.free_comfy_vram(local_url)
-    return msg
-
-
-def fetch_latest_workflow_into_batch():
+@panel_app.post("/api/batch/fetch-latest")
+def api_batch_fetch_latest(_user: str = Depends(verify_panel_auth)):
     local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
     try:
         wf_data, prompt_id = batch_engine.fetch_latest_workflow(local_url)
-    except RuntimeError as exc:
-        return gr.update(), gr.update(), f"❌ {exc}"
-    return _load_batch_workflow_dict(wf_data, f"ComfyUI /history ({prompt_id[:8]})")
+        return _load_batch_workflow_dict(wf_data, f"ComfyUI /history ({prompt_id[:8]})")
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_seeds, filename_prefix, repeats=1, auto_zip=False):
-    node_id, input_key = batch_engine.parse_node_selection(node_selection)
+@panel_app.post("/api/batch/start")
+async def api_batch_start(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    node_id, input_key = batch_engine.parse_node_selection(str(body.get("node_selection", "")))
     if not node_id or not input_key:
-        return get_batch_progress_html(), "⚠️ Сначала загрузите API Workflow и выберите целевой узел промпта."
-    prompts = batch_engine.parse_prompts_text(prompts_text)
+        raise HTTPException(status_code=400, detail="Сначала загрузите API Workflow и выберите узел промпта.")
+    prompts = batch_engine.parse_prompts_text(str(body.get("prompts_text", "")))
     if not prompts:
-        return get_batch_progress_html(), "⚠️ Введите хотя бы один промпт (по одному на строку)."
+        raise HTTPException(status_code=400, detail="Список промптов пуст.")
     with _batch_workflow_lock:
         wf_copy = json.loads(json.dumps(_batch_loaded_workflow)) if _batch_loaded_workflow else {}
+    if not wf_copy:
+        raise HTTPException(status_code=400, detail="Workflow не загружен.")
+
+    auto_zip = bool(body.get("auto_zip", False))
+    repeats = int(body.get("repeats", 1) or 1)
+    sequential = bool(body.get("sequential", True))
+    randomize_seeds = bool(body.get("randomize_seeds", True))
+    filename_prefix = str(body.get("filename_prefix", ""))
     local_url = os.environ.get("COMFY_API_LOCAL_URL", "http://127.0.0.1:8188")
 
     def _on_batch_complete(generated_files, _summary):
@@ -1938,11 +2113,11 @@ def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_s
             count, zip_size = panel_utils.create_filtered_zip(
                 entries, zip_path, STORED_ZIP_EXTENSIONS, progress_cb=progress
             )
-            return zip_path, f"✅ Авто-ZIP батча готов: **{count}** файлов ({format_file_size(zip_size)})."
+            return zip_path, f"Авто-ZIP батча готов: {count} файлов ({format_file_size(zip_size)})."
 
-        start_archive_job("output", f"⏳ Авто-ZIP батча ({len(entries)} файлов)...", worker)
+        start_archive_job("output", f"Авто-ZIP батча ({len(entries)} файлов)...", worker)
 
-    ok, message = batch_runner.start(
+    ok, msg = batch_runner.start(
         server_url=local_url,
         workflow_data=wf_copy,
         node_id=node_id,
@@ -1952,29 +2127,491 @@ def start_batch_from_panel(node_selection, prompts_text, sequential, randomize_s
         randomize_seeds=randomize_seeds,
         filename_prefix=filename_prefix,
         output_dir=OUTPUT_DIR,
-        repeats=int(repeats or 1),
+        repeats=repeats,
         on_complete=_on_batch_complete if auto_zip else None,
     )
-    prefix = "🚀 " if ok else "❌ "
-    return get_batch_progress_html(), prefix + message
+    return {"ok": ok, "message": msg}
 
 
-def stop_batch_from_panel(interrupt_current):
-    message = batch_runner.stop(interrupt_server=bool(interrupt_current))
-    return get_batch_progress_html(), f"⏹️ {message}"
+@panel_app.post("/api/batch/stop")
+async def api_batch_stop(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    msg = batch_runner.stop(interrupt_server=bool(body.get("interrupt", False)))
+    return {"ok": True, "message": msg}
 
 
-def refresh_batch_ui():
+@panel_app.get("/api/batch/status")
+def api_batch_status(_user: str = Depends(verify_panel_auth)):
     snap = batch_runner.snapshot()
-    return (
-        get_batch_progress_html(snap),
-        snap["rows"],
-        snap["logs"],
-        snap["last_image"],
-        f"**Последний промпт:** {snap['last_prompt']}" if snap["last_prompt"] else "",
+    last_img = snap.get("last_image")
+    last_url = None
+    if last_img and os.path.isfile(last_img):
+        try:
+            rel = os.path.relpath(last_img, OUTPUT_DIR)
+            if not rel.startswith(".."):
+                last_url = f"/api/output/file?path={quote(rel, safe='/')}"
+        except ValueError:
+            pass
+    snap["last_image_url"] = last_url
+    snap["elapsed"] = (
+        format_elapsed_time((snap["finished_at"] or time.time()) - snap["started_at"])
+        if snap["started_at"] else ""
     )
+    return snap
 
 
+# Output Gallery API
+@panel_app.get("/api/output")
+def api_output_list(q: str = "", limit: int = 50, kind: str = "all", _user: str = Depends(verify_panel_auth)):
+    images, videos = _collect_output_entries()
+    f_images = panel_utils.filter_output_entries(images, search_query=q, limit=limit if kind in ("all", "image") else 0)
+    f_videos = panel_utils.filter_output_entries(videos, search_query=q, limit=limit if kind in ("all", "video") else 0)
+
+    items = []
+    if kind in ("all", "image"):
+        for full_path, rel, sz, mt in f_images:
+            items.append({
+                "rel_path": rel,
+                "name": os.path.basename(rel),
+                "kind": "image",
+                "size_bytes": sz,
+                "size_str": format_file_size(sz),
+                "mtime": mt,
+                "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt)),
+                "url": f"/api/output/file?path={quote(rel, safe='/')}",
+            })
+    if kind in ("all", "video"):
+        for full_path, rel, sz, mt in f_videos:
+            items.append({
+                "rel_path": rel,
+                "name": os.path.basename(rel),
+                "kind": "video",
+                "size_bytes": sz,
+                "size_str": format_file_size(sz),
+                "mtime": mt,
+                "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt)),
+                "url": f"/api/output/file?path={quote(rel, safe='/')}",
+            })
+    items.sort(key=lambda item: (-item["mtime"], item["rel_path"].lower()))
+    if limit and limit > 0:
+        items = items[:int(limit)]
+    total_size = sum(i["size_bytes"] for i in items)
+    return {
+        "items": items,
+        "total_images": len(images),
+        "total_videos": len(videos),
+        "shown": len(items),
+        "total_size_str": format_file_size(total_size),
+    }
+
+
+@panel_app.get("/api/output/file")
+def api_output_file(path: str, download: int = 0, _user: str = Depends(verify_panel_auth)):
+    try:
+        target_path, _ = resolve_output_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.isfile(target_path):
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    if download:
+        return FileResponse(target_path, filename=os.path.basename(target_path))
+    return FileResponse(target_path)
+
+
+@panel_app.get("/api/output/meta")
+def api_output_meta(path: str, _user: str = Depends(verify_panel_auth)):
+    try:
+        target_path, rel = resolve_output_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.isfile(target_path):
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    size_bytes = os.path.getsize(target_path)
+    meta = panel_utils.extract_png_metadata(target_path) if target_path.lower().endswith(".png") else {
+        "width": None, "height": None, "prompts": [], "has_workflow": False,
+    }
+    return {
+        "rel_path": rel,
+        "size_bytes": size_bytes,
+        "size_str": format_file_size(size_bytes),
+        "width": meta["width"],
+        "height": meta["height"],
+        "prompts": meta["prompts"],
+        "has_workflow": meta["has_workflow"],
+    }
+
+
+@panel_app.post("/api/output/delete")
+async def api_output_delete(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    paths = body.get("paths") or []
+    removed = 0
+    freed = 0
+    for rel in paths:
+        try:
+            target_path, _ = resolve_output_path(str(rel))
+            if os.path.isfile(target_path):
+                freed += os.path.getsize(target_path)
+                os.remove(target_path)
+                removed += 1
+        except Exception:
+            continue
+    return {"ok": True, "removed": removed, "freed_str": format_file_size(freed)}
+
+
+@panel_app.post("/api/output/zip")
+async def api_output_zip(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    selected_paths = body.get("paths") or []
+    entries = []
+    if selected_paths:
+        for rel in selected_paths:
+            try:
+                target_path, norm = resolve_output_path(str(rel))
+                if os.path.isfile(target_path):
+                    st = os.stat(target_path)
+                    entries.append((target_path, norm, st.st_size, st.st_mtime))
+            except ValueError:
+                continue
+    else:
+        q = str(body.get("q", ""))
+        limit = int(body.get("limit", 50) or 0)
+        images, videos = _collect_output_entries()
+        entries = (
+            panel_utils.filter_output_entries(images, search_query=q, limit=limit)
+            + panel_utils.filter_output_entries(videos, search_query=q, limit=limit)
+        )
+    if not entries:
+        return {"ok": False, "message": "Нет файлов для упаковки в ZIP."}
+
+    def worker(progress):
+        zip_path = make_download_path("comfyui_output", suffix=".zip")
+        count, zip_size = panel_utils.create_filtered_zip(
+            entries, zip_path, STORED_ZIP_EXTENSIONS, progress_cb=progress
+        )
+        return zip_path, f"ZIP готов: {count} файлов ({format_file_size(zip_size)})."
+
+    ok, msg = start_archive_job("output", f"Собираем ZIP ({len(entries)} файлов)...", worker)
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.get("/api/archives/status")
+def api_archives_status(_user: str = Depends(verify_panel_auth)):
+    return {
+        "output": get_archive_job_info("output"),
+        "workspace": get_archive_job_info("workspace"),
+    }
+
+
+@panel_app.get("/api/archives/download/{job_name}")
+def api_archives_download(job_name: str, _user: str = Depends(verify_panel_auth)):
+    if job_name not in archive_jobs:
+        raise HTTPException(status_code=404, detail="Задача архивации не найдена")
+    with archive_job_lock:
+        job = dict(archive_jobs[job_name])
+    if job["state"] != "ready" or not job["path"] or not os.path.isfile(job["path"]):
+        raise HTTPException(status_code=404, detail="Архив еще не готов")
+    return FileResponse(job["path"], filename=os.path.basename(job["path"]))
+
+
+# Models & Cache API
+@panel_app.get("/api/models")
+def api_models_list(
+    q: str = "",
+    source: str = "Все",
+    folder: str = "Все папки",
+    sort: str = "Самые тяжёлые",
+    _user: str = Depends(verify_panel_auth),
+):
+    all_records = _collect_model_records()
+    filtered = panel_utils.filter_and_sort_models(
+        all_records,
+        search_query=q,
+        source_filter=source,
+        folder_filter=folder,
+        sort_by=sort,
+    )
+    total_size = sum(r["size_bytes"] for r in filtered)
+    return {
+        "items": filtered,
+        "folders": ["Все папки"] + list_model_folders(),
+        "total_count": len(all_records),
+        "filtered_count": len(filtered),
+        "total_size_bytes": total_size,
+        "total_size_str": format_file_size(total_size),
+    }
+
+
+@panel_app.post("/api/models/delete")
+async def api_models_delete(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    paths = body.get("paths") or []
+    delete_hf_cache = bool(body.get("delete_hf_cache", True))
+    if not paths:
+        return {"ok": False, "message": "Не выбрано ни одной модели."}
+    if download_job_lock.locked():
+        return {"ok": False, "message": "Дождитесь завершения активной загрузки моделей."}
+
+    registry = read_model_registry()
+    removed = 0
+    freed = 0
+    caches = 0
+    errors = 0
+    for rel in paths:
+        try:
+            rec = registry.get(rel)
+            target_path, normalized = resolve_model_inventory_path(str(rel))
+            if os.path.isfile(target_path) and not os.path.islink(target_path):
+                freed += os.path.getsize(target_path)
+                os.remove(target_path)
+                removed += 1
+            remove_registry_record(normalized)
+            if delete_hf_cache and rec and remove_huggingface_repo_cache(rec["source_url"]):
+                caches += 1
+        except Exception:
+            errors += 1
+
+    msg = f"Удалено моделей: {removed} (освобождено {format_file_size(freed)})"
+    if caches:
+        msg += f", HF cache: {caches}"
+    if errors:
+        msg += f", ошибок: {errors}"
+    return {"ok": True, "removed": removed, "freed_str": format_file_size(freed), "message": msg}
+
+
+@panel_app.get("/api/cache")
+def api_cache_overview(_user: str = Depends(verify_panel_auth)):
+    rows, total, summary = panel_utils.scan_cache_usage(_get_cache_targets())
+    items = [{"label": r[0], "path": r[1], "size_str": r[2]} for r in rows]
+    return {"items": items, "total_bytes": total, "total_size_str": format_file_size(total), "summary": summary}
+
+
+@panel_app.post("/api/cache/clear")
+async def api_cache_clear(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    labels = set(body.get("labels") or [])
+    if not labels:
+        return {"ok": False, "message": "Выберите хотя бы один кэш."}
+    target_map = dict(_get_cache_targets())
+    paths = [target_map[label] for label in labels if label in target_map]
+    freed, removed, errors = panel_utils.clear_cache_directories(paths)
+    return {
+        "ok": True,
+        "freed_str": format_file_size(freed),
+        "removed": removed,
+        "errors": errors,
+        "message": f"Очищено объектов: {removed}, освобождено {format_file_size(freed)}.",
+    }
+
+
+# Workspace API
+@panel_app.get("/api/workspace/list")
+def api_workspace_list(path: str = "", q: str = "", _user: str = Depends(verify_panel_auth)):
+    try:
+        rel_path, entries = list_workspace_files(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    query = (q or "").strip().lower()
+    if query:
+        entries = [e for e in entries if query in e["name"].lower()]
+    parent = os.path.dirname(rel_path) if rel_path else ""
+    return {
+        "path": rel_path,
+        "parent": parent,
+        "display_path": f"/workspace/{rel_path}".rstrip("/") or "/workspace",
+        "entries": entries,
+    }
+
+
+@panel_app.get("/api/workspace/file")
+def api_workspace_file(path: str, download: int = 1, _user: str = Depends(verify_panel_auth)):
+    try:
+        abs_path, _ = resolve_workspace_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.isfile(abs_path):
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    if download:
+        return FileResponse(abs_path, filename=os.path.basename(abs_path))
+    return FileResponse(abs_path)
+
+
+@panel_app.get("/api/workspace/text")
+def api_workspace_read_text(path: str, _user: str = Depends(verify_panel_auth)):
+    try:
+        abs_path, rel = resolve_workspace_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ok, content, msg = panel_utils.read_editable_text_file(abs_path)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "path": rel, "content": content, "message": msg}
+
+
+@panel_app.post("/api/workspace/text")
+async def api_workspace_write_text(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    try:
+        abs_path, _ = resolve_workspace_path(str(body.get("path", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ok, msg = panel_utils.write_editable_text_file(abs_path, str(body.get("content", "")))
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg}
+
+
+@panel_app.post("/api/workspace/mkdir")
+async def api_workspace_mkdir(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    try:
+        current_dir, _ = resolve_workspace_path(str(body.get("path", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    clean_name = os.path.basename(str(body.get("name", "")).strip())
+    if not clean_name or clean_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Введите корректное имя папки.")
+    os.makedirs(os.path.join(current_dir, clean_name), exist_ok=True)
+    return {"ok": True, "message": f"Папка создана: {clean_name}"}
+
+
+@panel_app.post("/api/workspace/rename")
+async def api_workspace_rename(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    try:
+        abs_dir, _ = resolve_workspace_path(str(body.get("path", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ok, msg = panel_utils.safe_rename_entry(abs_dir, str(body.get("old_name", "")), str(body.get("new_name", "")))
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg}
+
+
+@panel_app.post("/api/workspace/delete")
+async def api_workspace_delete(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    name = str(body.get("name", "")).strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Не указан объект для удаления.")
+    try:
+        _, rel_dir = resolve_workspace_path(str(body.get("path", "")))
+        target_path, _ = resolve_workspace_path(os.path.join(rel_dir, name))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.lexists(target_path):
+        raise HTTPException(status_code=404, detail="Файл или папка не найдены.")
+    if os.path.isdir(target_path):
+        shutil.rmtree(target_path)
+    else:
+        os.remove(target_path)
+    return {"ok": True, "message": f"Удалено: {name}"}
+
+
+@panel_app.post("/api/workspace/zip")
+async def api_workspace_zip(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    path = str(body.get("path", ""))
+    name = str(body.get("name", "")).strip()
+    try:
+        _, rel_dir = resolve_workspace_path(path)
+        target_path, _ = resolve_workspace_path(os.path.join(rel_dir, name) if name else rel_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.isdir(target_path):
+        raise HTTPException(status_code=400, detail="Укажите существующую папку для упаковки в ZIP.")
+
+    def worker(progress):
+        archive_path = make_zip_from_folder(target_path, progress)
+        return archive_path, f"Папка `{name or 'workspace'}` упакована."
+
+    ok, msg = start_archive_job("workspace", f"Упаковка `{name or 'workspace'}` в ZIP...", worker)
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.post("/api/workspace/upload")
+async def api_workspace_upload(
+    path: str = Form(""),
+    files: List[UploadFile] = File(...),
+    _user: str = Depends(verify_panel_auth),
+):
+    try:
+        dest_dir, _ = resolve_workspace_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.isdir(dest_dir):
+        raise HTTPException(status_code=400, detail="Целевая папка не найдена.")
+    saved = 0
+    for up in files:
+        fname = os.path.basename(up.filename or "")
+        if not fname or fname in (".", ".."):
+            continue
+        dest_file = os.path.join(dest_dir, fname)
+        with open(dest_file, "wb") as out:
+            while True:
+                chunk = await up.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        saved += 1
+    return {"ok": True, "saved": saved, "message": f"Загружено файлов: {saved}"}
+
+
+@panel_app.post("/api/workspace/terminal")
+async def api_workspace_terminal(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    path = str(body.get("path", ""))
+    command = str(body.get("command", "")).strip()
+    if not command:
+        return {"output": "Введите команду."}
+    try:
+        working_dir, _ = resolve_workspace_path(path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not os.path.isdir(working_dir):
+        raise HTTPException(status_code=400, detail="Рабочая папка не найдена.")
+    try:
+        completed = subprocess.run(
+            command, cwd=working_dir, shell=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+        )
+        out = completed.stdout or ""
+        if len(out) > 20000:
+            out = out[-20000:]
+        return {"output": f"$ {command}\n[exit {completed.returncode}]\n{out}"}
+    except subprocess.TimeoutExpired as exc:
+        return {"output": f"$ {command}\n[timeout]\n{exc.stdout or ''}"}
+    except Exception as exc:
+        return {"output": f"Ошибка: {exc}"}
+
+
+# Extensions (Custom Nodes) API
+@panel_app.post("/api/nodes/install")
+async def api_nodes_install(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    ok, msg = install_custom_node(str(body.get("url", "")))
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.post("/api/nodes/preset")
+async def api_nodes_preset(request: Request, _user: str = Depends(verify_panel_auth)):
+    body = await request.json()
+    preset = str(body.get("preset", "")).lower()
+    if preset == "sparkvsr":
+        ok, msg = install_sparkvsr()
+    elif preset == "seedvr2":
+        ok, msg = install_seedvr2()
+    else:
+        raise HTTPException(status_code=400, detail=f"Неизвестный пресет: {preset}")
+    return {"ok": ok, "message": msg}
+
+
+@panel_app.get("/api/nodes/logs")
+def api_nodes_logs(_user: str = Depends(verify_panel_auth)):
+    return {"logs": get_node_logs()}
+
+
+# Legacy Template Export API (Basic Auth compatible for smoke-test & external scripts)
 @panel_app.get("/template-apis")
 def list_template_apis(request: Request):
     verify_template_api_auth(request)
@@ -1992,12 +2629,7 @@ def get_template_api(template_id: int, request: Request):
     raise HTTPException(status_code=404, detail="Шаблон не найден")
 
 
-def verify_chunk_upload_token(request):
-    provided = request.headers.get("x-upload-token", "")
-    if not secrets.compare_digest(provided, CHUNK_UPLOAD_TOKEN):
-        raise HTTPException(status_code=403, detail="Недействительный токен загрузки")
-
-
+# Chunked Upload API (bypasses Runpod Proxy body limits)
 def cleanup_stale_chunk_uploads():
     cutoff = time.time() - 24 * 60 * 60
     with chunk_upload_lock:
@@ -2067,7 +2699,6 @@ async def chunk_upload_chunk(upload_id: str, index: int, request: Request):
         session = chunk_upload_sessions.get(upload_id)
         if session is None:
             raise HTTPException(status_code=404, detail="Сессия загрузки не найдена")
-        # Повтор уже принятой части возможен, если прокси потерял только ответ.
         if index < session["next_index"]:
             return {"received": session["received"], "already_received": True}
         if index != session["next_index"]:
@@ -2079,8 +2710,7 @@ async def chunk_upload_chunk(upload_id: str, index: int, request: Request):
             output.flush()
         session["received"] += len(chunk)
         session["next_index"] += 1
-        received = session["received"]
-    return {"received": received}
+        return {"received": session["received"]}
 
 
 @panel_app.post("/chunk-upload/finish/{upload_id}")
@@ -2101,1691 +2731,5 @@ async def chunk_upload_finish(upload_id: str, request: Request):
     return {"ok": True, "path": target_path}
 
 
-def get_top_status_banner_html():
-    """Compact always-visible status bar: ComfyUI state, disk space, batch/download progress."""
-    status_text, pid_text = get_comfy_status()
-    is_up = "Запущен" in status_text
-    comfy_color = "#22c55e" if is_up else "#ef4444"
-    comfy_label = f"ComfyUI: {'Работает' if is_up else 'Остановлен'}"
-    if is_up and pid_text:
-        comfy_label += f" ({pid_text})"
-
-    disk_path = "/workspace" if os.path.exists("/workspace") else "/"
-    try:
-        disk = shutil.disk_usage(disk_path)
-        free_gb = disk.free / (1024 ** 3)
-        total_gb = disk.total / (1024 ** 3)
-        used_pct = (disk.used / disk.total * 100.0) if disk.total else 0.0
-        disk_color = "#ef4444" if free_gb < 10 else ("#f59e0b" if free_gb < 25 else "#38bdf8")
-        disk_label = f"💾 {disk_path}: {free_gb:.1f} / {total_gb:.0f} ГБ свободно ({used_pct:.0f}%)"
-    except OSError:
-        disk_color = "#94a3b8"
-        disk_label = "💾 Диск: н/д"
-
-    snap = batch_runner.snapshot()
-    if snap["running"]:
-        batch_badge = (
-            f'<span style="padding:4px 10px;border-radius:999px;background:rgba(249,115,22,0.18);'
-            f'border:1px solid #f97316;font-size:0.86em">📦 Батч: {snap["completed"]}/{snap["total"]}</span>'
-        )
-    else:
-        batch_badge = ""
-
-    with _dl_progress_lock:
-        dl_active = _dl_progress["active"]
-    dl_badge = (
-        '<span style="padding:4px 10px;border-radius:999px;background:rgba(34,197,94,0.18);'
-        'border:1px solid #22c55e;font-size:0.86em">⬇️ Идёт загрузка моделей</span>'
-        if dl_active else ""
-    )
-
-    return (
-        '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;'
-        'padding:10px 14px;border-radius:10px;margin-bottom:8px;'
-        'background:var(--background-fill-secondary);border:1px solid var(--border-color-primary)">'
-        f'<span style="display:inline-flex;align-items:center;gap:6px;font-weight:600">'
-        f'<span style="width:10px;height:10px;border-radius:50%;background:{comfy_color}"></span>'
-        f'{_escape_html(comfy_label)}</span>'
-        f'<span style="color:{disk_color};font-weight:500">{_escape_html(disk_label)}</span>'
-        f'{batch_badge}{dl_badge}</div>'
-    )
-
-
-# --- Улучшенный Output (фильтры, PNG-метаданные, 1-клик скачивание, удаление) ---
-
-OUTPUT_LIMIT_CHOICES = ["Последние 50", "Последние 20", "Последние 100", "Все файлы"]
-
-
-def _parse_output_limit(limit_label):
-    mapping = {"Последние 20": 20, "Последние 50": 50, "Последние 100": 100, "Все файлы": 0}
-    return mapping.get(limit_label, 50)
-
-
-def _collect_output_entries():
-    images, videos = [], []
-    if not os.path.isdir(OUTPUT_DIR):
-        return images, videos
-    for root, _, files in os.walk(OUTPUT_DIR):
-        for file_name in files:
-            full_path = os.path.join(root, file_name)
-            if os.path.islink(full_path) or not os.path.isfile(full_path):
-                continue
-            ext = os.path.splitext(file_name)[1].lower()
-            try:
-                stat = os.stat(full_path)
-            except OSError:
-                continue
-            rel = os.path.relpath(full_path, OUTPUT_DIR)
-            entry = (full_path, rel, stat.st_size, stat.st_mtime)
-            if ext in OUTPUT_IMAGE_EXTENSIONS:
-                images.append(entry)
-            elif ext in OUTPUT_VIDEO_EXTENSIONS:
-                videos.append(entry)
-    images.sort(key=lambda item: (-item[3], item[1].lower()))
-    videos.sort(key=lambda item: (-item[3], item[1].lower()))
-    return images, videos
-
-
-def build_filtered_output_gallery(search_query="", limit_label="Последние 50"):
-    images, videos = _collect_output_entries()
-    limit = _parse_output_limit(limit_label)
-    f_images = panel_utils.filter_output_entries(images, search_query=search_query, limit=limit)
-    f_videos = panel_utils.filter_output_entries(videos, search_query=search_query, limit=limit)
-
-    gallery_items = [(p, f"{rel}  ({format_file_size(sz)})") for p, rel, sz, _ in f_images]
-    video_rows = [
-        [rel, format_file_size(sz), time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mt))]
-        for _, rel, sz, mt in f_videos
-    ]
-    total_size = sum(item[2] for item in f_images) + sum(item[2] for item in f_videos)
-    status = (
-        f"Показано изображений: **{len(f_images)}/{len(images)}** · "
-        f"Видео: **{len(f_videos)}/{len(videos)}** · "
-        f"Размер выборки: **{format_file_size(total_size)}**"
-    )
-    return gallery_items, video_rows, status
-
-
-def gallery_select_output_v2(evt: gr.SelectData):
-    caption = evt.value.get("caption", "") if isinstance(evt.value, dict) else ""
-    if not caption:
-        return "", gr.Image(value=None, visible=False), "Файл не определён.", gr.update(value=None, interactive=False)
-    relative_path = caption.split("  (")[0].strip()
-    try:
-        target_path, _ = resolve_output_path(relative_path)
-        if not os.path.isfile(target_path):
-            return "", gr.Image(value=None, visible=False), "Файл не найден.", gr.update(value=None, interactive=False)
-        meta_md = panel_utils.format_output_metadata_md(target_path, relative_path)
-        return (
-            relative_path,
-            gr.Image(value=target_path, visible=True),
-            meta_md,
-            gr.update(value=target_path, interactive=True),
-        )
-    except Exception as exc:
-        return "", gr.Image(value=None, visible=False), f"Ошибка: {exc}", gr.update(value=None, interactive=False)
-
-
-def video_table_select_output_v2(table_data, evt: gr.SelectData):
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    relative_path = table_cell_value(table_data, row_index)
-    if not relative_path:
-        return "", gr.Video(value=None, visible=False), "Файл не определён.", gr.update(value=None, interactive=False)
-    try:
-        target_path, _ = resolve_output_path(relative_path)
-        if not os.path.isfile(target_path):
-            return relative_path, gr.Video(value=None, visible=False), "Видео не найдено.", gr.update(value=None, interactive=False)
-        meta_md = panel_utils.format_output_metadata_md(target_path, relative_path)
-        return (
-            relative_path,
-            gr.Video(value=target_path, visible=True),
-            meta_md,
-            gr.update(value=target_path, interactive=True),
-        )
-    except Exception as exc:
-        return "", gr.Video(value=None, visible=False), f"Ошибка: {exc}", gr.update(value=None, interactive=False)
-
-
-def delete_selected_output_file(relative_path, search_query, limit_label):
-    if not relative_path:
-        gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
-        return gal, vids, st, "", gr.Image(value=None, visible=False), "⚠️ Сначала выберите файл в галерее или таблице.", gr.update(value=None, interactive=False)
-    try:
-        target_path, normalized = resolve_output_path(relative_path)
-        if os.path.isfile(target_path):
-            os.remove(target_path)
-            msg = f"🗑️ Удалён файл: `{normalized}`"
-        else:
-            msg = f"⚠️ Файл уже отсутствует: `{normalized}`"
-    except Exception as exc:
-        msg = f"❌ Ошибка удаления: {exc}"
-    gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
-    return gal, vids, st, "", gr.Image(value=None, visible=False), msg, gr.update(value=None, interactive=False)
-
-
-def clear_output_files(confirmed, search_query, limit_label):
-    if not confirmed:
-        gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
-        return gal, vids, st, "⚠️ Сначала отметьте чекбокс подтверждения очистки.", False
-    images, videos = _collect_output_entries()
-    limit = _parse_output_limit(limit_label)
-    targets = (
-        panel_utils.filter_output_entries(images, search_query=search_query, limit=limit)
-        + panel_utils.filter_output_entries(videos, search_query=search_query, limit=limit)
-    )
-    removed = 0
-    freed = 0
-    for full_path, _, size_bytes, _ in targets:
-        try:
-            if os.path.isfile(full_path):
-                os.remove(full_path)
-                removed += 1
-                freed += size_bytes
-        except OSError:
-            pass
-    gal, vids, st = build_filtered_output_gallery(search_query, limit_label)
-    return gal, vids, st, f"🧹 Удалено файлов: **{removed}** (освобождено **{format_file_size(freed)}**).", False
-
-
-def download_filtered_output_zip(search_query, limit_label):
-    images, videos = _collect_output_entries()
-    limit = _parse_output_limit(limit_label)
-    entries = (
-        panel_utils.filter_output_entries(images, search_query=search_query, limit=limit)
-        + panel_utils.filter_output_entries(videos, search_query=search_query, limit=limit)
-    )
-    if not entries:
-        return None, "⚠️ Нет файлов, подходящих под текущий фильтр."
-
-    def worker(progress):
-        zip_path = make_download_path("comfyui_output", suffix=".zip")
-        count, zip_size = panel_utils.create_filtered_zip(
-            entries, zip_path, STORED_ZIP_EXTENSIONS, progress_cb=progress
-        )
-        return zip_path, f"✅ ZIP готов: **{count}** файлов ({format_file_size(zip_size)}). Нажмите кнопку скачивания."
-
-    return start_archive_job("output", f"⏳ Собираем ZIP ({len(entries)} файлов) в фоне...", worker)
-
-
-# --- Объединённый менеджер моделей и кэша ---
-
-def _collect_model_records():
-    models_root = os.path.join(COMFY_DIR, "models")
-    registry = read_model_registry()
-    records = {}
-    if os.path.isdir(models_root):
-        for root, _, files in os.walk(models_root):
-            for file_name in files:
-                if os.path.splitext(file_name)[1].lower() not in MODEL_FILE_EXTENSIONS:
-                    continue
-                full_path = os.path.join(root, file_name)
-                if os.path.islink(full_path) or not os.path.isfile(full_path):
-                    continue
-                rel = os.path.relpath(full_path, models_root)
-                folder = rel.split(os.sep, 1)[0] if os.sep in rel else "."
-                try:
-                    stat = os.stat(full_path)
-                except OSError:
-                    continue
-                rec = registry.get(rel)
-                records[rel] = {
-                    "path": rel,
-                    "folder": folder,
-                    "status": "Загрузчик" if rec else "Найден на диске",
-                    "size_bytes": stat.st_size,
-                    "size_str": format_file_size(stat.st_size),
-                    "source": rec["source_url"] if rec else "—",
-                    "date": rec["downloaded_at"] if rec else time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime)),
-                    "sort_mtime": stat.st_mtime,
-                }
-    for rel, rec in registry.items():
-        if rel not in records:
-            folder = rel.split(os.sep, 1)[0] if os.sep in rel else "."
-            records[rel] = {
-                "path": rel,
-                "folder": folder,
-                "status": "Отсутствует",
-                "size_bytes": rec.get("size_bytes", 0),
-                "size_str": format_file_size(rec.get("size_bytes", 0)),
-                "source": rec.get("source_url", "—"),
-                "date": rec.get("downloaded_at", ""),
-                "sort_mtime": 0.0,
-            }
-    return list(records.values())
-
-
-def refresh_models_view(search_query="", source_filter="Все", folder_filter="Все папки", sort_by="Самые тяжёлые"):
-    all_records = _collect_model_records()
-    filtered = panel_utils.filter_and_sort_models(
-        all_records,
-        search_query=search_query,
-        source_filter=source_filter,
-        folder_filter=folder_filter,
-        sort_by=sort_by,
-    )
-    rows = [[r["path"], r["status"], r["size_str"], r["date"], r["source"]] for r in filtered]
-    choices = [(f"{r['path']}  ({r['size_str']} · {r['status']})", r["path"]) for r in filtered]
-    total_size = sum(r["size_bytes"] for r in filtered)
-    summary = (
-        f"Показано моделей: **{len(filtered)}/{len(all_records)}** · "
-        f"Суммарный размер выборки: **{format_file_size(total_size)}**"
-    )
-    return rows, gr.update(choices=choices, value=[]), summary, "Выбрано для удаления: **0** файлов (0 B)"
-
-
-def summarize_selected_models(selected_paths):
-    if not selected_paths:
-        return "Выбрано для удаления: **0** файлов (0 B)"
-    by_path = {r["path"]: r["size_bytes"] for r in _collect_model_records()}
-    total = sum(by_path.get(p, 0) for p in selected_paths)
-    return f"Выбрано для удаления: **{len(selected_paths)}** файлов — освободится **{format_file_size(total)}**"
-
-
-def select_all_visible_models(search_query, source_filter, folder_filter, sort_by):
-    filtered = panel_utils.filter_and_sort_models(
-        _collect_model_records(),
-        search_query=search_query,
-        source_filter=source_filter,
-        folder_filter=folder_filter,
-        sort_by=sort_by,
-    )
-    paths = [r["path"] for r in filtered]
-    return paths, summarize_selected_models(paths)
-
-
-def delete_selected_models_multi(selected_paths, delete_hf_cache, search_query, source_filter, folder_filter, sort_by):
-    if not selected_paths:
-        rows, cb_upd, summary, sel_md = refresh_models_view(search_query, source_filter, folder_filter, sort_by)
-        return "⚠️ Выберите хотя бы одну модель чекбоксом.", rows, cb_upd, summary, sel_md
-    if download_job_lock.locked():
-        rows, cb_upd, summary, sel_md = refresh_models_view(search_query, source_filter, folder_filter, sort_by)
-        return "⏳ Дождитесь завершения активной загрузки моделей.", rows, cb_upd, summary, sel_md
-
-    registry = read_model_registry()
-    removed = 0
-    freed = 0
-    caches = 0
-    errors = 0
-    for rel in selected_paths:
-        try:
-            rec = registry.get(rel)
-            target_path, normalized = resolve_model_inventory_path(rel)
-            if os.path.isfile(target_path) and not os.path.islink(target_path):
-                freed += os.path.getsize(target_path)
-                os.remove(target_path)
-                removed += 1
-            remove_registry_record(normalized)
-            if delete_hf_cache and rec and remove_huggingface_repo_cache(rec["source_url"]):
-                caches += 1
-        except Exception:
-            errors += 1
-
-    rows, cb_upd, summary, sel_md = refresh_models_view(search_query, source_filter, folder_filter, sort_by)
-    msg = (
-        f"✅ Удалено моделей: **{removed}** (освобождено **{format_file_size(freed)}**)"
-        + (f", HF cache: **{caches}**" if caches else "")
-        + (f", ошибок: **{errors}**" if errors else "")
-    )
-    return msg, rows, cb_upd, summary, sel_md
-
-
-def _get_cache_targets():
-    hf_home = os.environ.get("HF_HOME", os.path.join(FILE_MANAGER_ROOT, ".cache", "huggingface"))
-    return [
-        ("Hugging Face Hub cache", os.environ.get("HF_HUB_CACHE", os.path.join(hf_home, "hub"))),
-        ("HF Xet cache", os.environ.get("HF_XET_CACHE", os.path.join(hf_home, "xet"))),
-        ("PyTorch cache", os.environ.get("TORCH_HOME", os.path.join(FILE_MANAGER_ROOT, ".cache", "torch"))),
-        ("Временные ZIP-архивы панели", FILE_DOWNLOAD_DIR),
-    ]
-
-
-def get_cache_overview():
-    rows, _, summary = panel_utils.scan_cache_usage(_get_cache_targets())
-    return rows, summary
-
-
-def clear_selected_caches(selected_labels):
-    if not selected_labels:
-        rows, summary = get_cache_overview()
-        return rows, summary, "⚠️ Отметьте хотя бы один кэш для очистки."
-    target_map = dict(_get_cache_targets())
-    paths = [target_map[label] for label in selected_labels if label in target_map]
-    freed, removed, errors = panel_utils.clear_cache_directories(paths)
-    rows, summary = get_cache_overview()
-    msg = f"🧹 Очищено объектов: **{removed}**, освобождено **{format_file_size(freed)}**" + (
-        f" (ошибок: {errors})" if errors else ""
-    )
-    return rows, summary, msg
-
-
-# --- Улучшенный Workspace (быстрые пути, открытие по клику, поиск, переименование, редактор) ---
-
-def list_workspace_files_filtered(path, search_query=""):
-    current_path, rows, status = list_workspace_files(path)
-    query = (search_query or "").strip().lower()
-    if query:
-        rows = [row for row in rows if query in row[0].lower()]
-        status += f" · фильтр `{search_query.strip()}`: **{len(rows)}**"
-    return current_path, rows, status
-
-
-def workspace_nav_view(path, search_query=""):
-    current_path, rows, status = list_workspace_files_filtered(path, search_query)
-    return current_path, rows, status, "", "", gr.update(value=None, interactive=False), "", ""
-
-
-def workspace_parent_nav(path, search_query=""):
-    _, relative_path = resolve_workspace_path(path)
-    parent = os.path.dirname(relative_path) if relative_path else ""
-    return workspace_nav_view(parent, search_query)
-
-
-def workspace_click_row(path, search_query, table_data, evt: gr.SelectData):
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    selected_name = table_cell_value(table_data, row_index, 0)
-    entry_type = table_cell_value(table_data, row_index, 1)
-    if not selected_name:
-        current_path, rows, status = list_workspace_files_filtered(path, search_query)
-        return current_path, rows, status, "", "", gr.update(value=None, interactive=False), "", ""
-    try:
-        _, relative_path = resolve_workspace_path(path)
-        target_rel = os.path.join(relative_path, selected_name) if relative_path else selected_name
-        abs_target, norm_rel = resolve_workspace_path(target_rel)
-        if entry_type == "Папка" or os.path.isdir(abs_target):
-            return workspace_nav_view(norm_rel, "")
-        current_path, rows, _ = list_workspace_files_filtered(relative_path, search_query)
-        dl_upd = gr.update(value=abs_target, interactive=True) if os.path.isfile(abs_target) else gr.update(value=None, interactive=False)
-        ok_edit, text_content, edit_msg = panel_utils.read_editable_text_file(abs_target)
-        return (
-            current_path,
-            rows,
-            f"Выбран файл: **{selected_name}**",
-            selected_name,
-            selected_name,
-            dl_upd,
-            text_content if ok_edit else "",
-            edit_msg,
-        )
-    except Exception as exc:
-        current_path, rows, _ = list_workspace_files_filtered(path, search_query)
-        return current_path, rows, f"Ошибка: {exc}", "", "", gr.update(value=None, interactive=False), "", ""
-
-
-def workspace_rename_selected(path, search_query, selected_name, new_name):
-    try:
-        abs_dir, rel_dir = resolve_workspace_path(path)
-        ok, msg = panel_utils.safe_rename_entry(abs_dir, selected_name, new_name)
-        _, rows, _ = list_workspace_files_filtered(rel_dir, search_query)
-        new_sel = new_name.strip() if ok else selected_name
-        return msg, rows, new_sel
-    except Exception as exc:
-        _, rows, _ = list_workspace_files_filtered(path, search_query)
-        return f"Ошибка: {exc}", rows, selected_name
-
-
-def workspace_save_editor(path, selected_name, content):
-    if not selected_name:
-        return "⚠️ Сначала выберите текстовый файл."
-    try:
-        _, rel_dir = resolve_workspace_path(path)
-        target_rel = os.path.join(rel_dir, selected_name) if rel_dir else selected_name
-        abs_target, _ = resolve_workspace_path(target_rel)
-        _, msg = panel_utils.write_editable_text_file(abs_target, content)
-        return msg
-    except Exception as exc:
-        return f"❌ Ошибка: {exc}"
-
-
-# --- Браузер шаблонов (официальные ComfyUI + SQLite templates_models.db) ---
-
-_template_catalog_lock = threading.Lock()
-_template_catalog_cache = None
-
-
-def _resolve_templates_db_path():
-    override = os.environ.get("COMFY_TEMPLATES_DB")
-    if override and os.path.isfile(override):
-        return override
-    for candidate in (
-        os.path.join(BASE_DIR, "templates_models.db"),
-        os.path.join(BASE_DIR, "faq", "templates_models.db"),
-    ):
-        if os.path.isfile(candidate):
-            return candidate
-    return None
-
-
-def _get_template_catalog(force_reload=False):
-    global _template_catalog_cache
-    with _template_catalog_lock:
-        if _template_catalog_cache is not None and not force_reload:
-            return _template_catalog_cache
-        official = template_browser.load_official_templates(lang="ru")
-        sqlite_items = template_browser.load_sqlite_templates(_resolve_templates_db_path())
-        combined = official + sqlite_items
-        _template_catalog_cache = {item["key"]: item for item in combined}
-        return _template_catalog_cache
-
-
-def refresh_templates_browser(search_query="", type_filter="Все типы", source_filter="Все источники", hide_cloud=True, sort_by="📅 Новые сверху (по дате)", force_reload=False):
-    catalog = _get_template_catalog(force_reload=force_reload)
-    all_entries = list(catalog.values())
-    filtered = template_browser.filter_and_sort_templates(
-        all_entries,
-        search_query=search_query,
-        type_filter=type_filter,
-        source_filter=source_filter,
-        hide_cloud_api=bool(hide_cloud),
-        sort_by=sort_by,
-    )
-    rows = [
-        [
-            item["key"],
-            item["title"],
-            item["type_label"],
-            item["date"] or "—",
-            str(item["model_count_hint"]),
-            item["source"],
-        ]
-        for item in filtered
-    ]
-    summary = f"Показано шаблонов: **{len(filtered)}** из **{len(all_entries)}**"
-    return rows, summary
-
-
-def select_template_row(table_data, evt: gr.SelectData):
-    row_index = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-    key = table_cell_value(table_data, row_index, 0)
-    if not key:
-        return "", "Выберите шаблон в таблице.", [], gr.update(choices=[], value=[])
-    catalog = _get_template_catalog()
-    entry = catalog.get(key)
-    if not entry:
-        return "", f"Шаблон `{key}` не найден.", [], gr.update(choices=[], value=[])
-
-    models = template_browser.resolve_template_models(entry)
-    annotated, present_count = template_browser.check_models_presence(models, COMFY_DIR)
-    model_rows = [
-        [
-            "🟢 Есть" if m["present"] else "⬇️ Не скачана",
-            m["directory"],
-            m["name"],
-            m["url"],
-        ]
-        for m in annotated
-    ]
-    cb_choices = [
-        (
-            f"{'🟢 Есть' if m['present'] else '⬇️ Скачать'}: models/{m['directory']}/{m['name']}",
-            f"{m['directory']}/{m['name']}",
-        )
-        for m in annotated
-    ]
-    cb_default = [f"{m['directory']}/{m['name']}" for m in annotated if not m["present"]]
-
-    tags_str = ", ".join(entry.get("tags") or []) or "—"
-    date_str = entry.get("date") or "—"
-    if not models:
-        readiness = "ℹ️ В этом шаблоне нет встроенных ссылок на локальные модели."
-    elif present_count == len(models):
-        readiness = f"🟢 Все модели уже на диске ({present_count}/{len(models)})."
-    else:
-        readiness = f"⏳ На диске: **{present_count}/{len(models)}** · Нужно скачать: **{len(models) - present_count}**"
-
-    detail_lines = [
-        f"### {entry['title']}",
-        f"**Тип:** {entry['type_label']} · **Дата:** `{date_str}` · **Источник:** {entry['source']}",
-        f"**Теги:** {tags_str}",
-        readiness,
-    ]
-    if entry.get("description"):
-        detail_lines.append(f"> {entry['description']}")
-    return key, "\n\n".join(detail_lines), model_rows, gr.update(choices=cb_choices, value=cb_default)
-
-
-def _run_template_models_download(missing_models, parallel_count):
-    import concurrent.futures
-
-    env, hf_token, civitai_token = build_downloader_env()
-    total = len(missing_models)
-    workers = max(1, min(int(parallel_count), 4, total))
-    set_download_progress(
-        active=True, mode="batch", started=time.time(),
-        total=total, completed=0, failed=0,
-        last_line=f"Загрузка моделей шаблона ({total} шт., потоков: {workers})...",
-    )
-    add_download_log(f"\n=== Загрузка моделей шаблона: {total} файлов (потоков: {workers}) ===")
-    add_download_log(f"Hugging Face token: {'настроен' if hf_token else 'не настроен'}")
-    add_download_log(f"Civitai token: {'настроен' if civitai_token else 'не настроен'}")
-
-    def _dl_one(idx, model):
-        if download_cancelled:
-            return False
-        cmd = [
-            "bash", DOWNLOADER_SCRIPT,
-            "--download", model["url"],
-            "--folder", model["directory"],
-            "--filename", model["name"],
-            "--yes",
-        ]
-        add_download_log(f"[{idx}/{total}] models/{model['directory']}/{model['name']}")
-        rc = stream_download_process(cmd, dict(env), log_prefix=f"[{idx}/{total}] ")
-        with _dl_progress_lock:
-            if rc == 0:
-                _dl_progress["completed"] += 1
-            else:
-                _dl_progress["failed"] += 1
-        return rc == 0
-
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_dl_one, idx, m) for idx, m in enumerate(missing_models, start=1)]
-            for f in futures:
-                f.result()
-        add_download_log("=== Загрузка моделей шаблона завершена ===")
-    finally:
-        reset_download_progress()
-        download_job_lock.release()
-
-
-def download_selected_template_models(selected_key, selected_model_keys, parallel_count):
-    if not selected_key:
-        return "⚠️ Сначала выберите шаблон в таблице."
-    catalog = _get_template_catalog()
-    entry = catalog.get(selected_key)
-    if not entry:
-        return f"⚠️ Шаблон `{selected_key}` не найден."
-    models = template_browser.resolve_template_models(entry)
-    if not models:
-        return "ℹ️ У этого шаблона нет моделей со ссылками для скачивания."
-    selected_set = set(selected_model_keys or [])
-    if not selected_set:
-        return "⚠️ Отметьте хотя бы одну модель в чекбоксах ниже таблицы."
-    annotated, _ = template_browser.check_models_presence(models, COMFY_DIR)
-    to_download = [
-        m for m in annotated
-        if f"{m['directory']}/{m['name']}" in selected_set and not m["present"]
-    ]
-    if not to_download:
-        return "🟢 Все отмеченные модели этого шаблона уже скачаны на диск!"
-    if not os.path.exists(DOWNLOADER_SCRIPT):
-        return f"❌ Не найден загрузчик `{DOWNLOADER_SCRIPT}`."
-    if not download_job_lock.acquire(blocking=False):
-        return "⏳ Уже выполняется другая загрузка. Дождитесь завершения или нажмите «Отменить»."
-
-    global download_cancelled
-    download_cancelled = False
-    threading.Thread(
-        target=_run_template_models_download,
-        args=(to_download, parallel_count),
-        daemon=True,
-    ).start()
-    return f"🚀 Запущена загрузка **{len(to_download)}** моделей для «{entry['title']}» (потоков: {int(parallel_count)})."
-
-
-def save_selected_template_workflow(selected_key):
-    if not selected_key:
-        return "⚠️ Сначала выберите шаблон в таблице."
-    catalog = _get_template_catalog()
-    entry = catalog.get(selected_key)
-    if not entry:
-        return f"⚠️ Шаблон `{selected_key}` не найден."
-
-    workflows_dir = os.path.join(COMFY_DIR, "user", "default", "workflows")
-    os.makedirs(workflows_dir, exist_ok=True)
-
-    if entry.get("workflow_path") and os.path.isfile(entry["workflow_path"]):
-        target_name = os.path.basename(entry["workflow_path"])
-        dest = os.path.join(workflows_dir, target_name)
-        try:
-            shutil.copy2(entry["workflow_path"], dest)
-            return f"✅ Workflow сохранён в ComfyUI: `user/default/workflows/{target_name}` (обновите список в ComfyUI)."
-        except OSError as exc:
-            return f"❌ Ошибка копирования: {exc}"
-
-    if entry.get("db_id") is not None:
-        helper = os.path.join(BASE_DIR, "comfy_template_startup.py")
-        try:
-            completed = subprocess.run(
-                [sys.executable, helper, "prepare", "--templates", str(entry["db_id"])],
-                capture_output=True, text=True, check=False, env=os.environ.copy(),
-            )
-            if completed.returncode != 0:
-                return f"❌ Ошибка экспорта API JSON: {completed.stderr or completed.stdout}"
-            wf_src = os.path.join(TEMPLATE_EXPORT_DIR, f"{entry['db_id']}.workflow.json")
-            if os.path.isfile(wf_src):
-                safe_name = batch_engine.sanitize_folder_name(entry["title"]) + ".json"
-                shutil.copy2(wf_src, os.path.join(workflows_dir, safe_name))
-            return (
-                f"✅ API JSON экспортирован в `template_apis/{entry['db_id']}.api.json` "
-                f"(нажмите 🔄 во вкладке **📦 Пакетная генерация**) и workflow сохранён в ComfyUI."
-            )
-        except OSError as exc:
-            return f"❌ Ошибка: {exc}"
-    return "⚠️ Файл workflow для этого шаблона недоступен."
-
-
-CHUNK_UPLOADER_JS = f"""
-() => {{
-  const init = () => {{
-    const button = document.getElementById('chunk-upload-button');
-    const picker = document.getElementById('chunk-upload-files');
-    const destination = document.getElementById('chunk-upload-destination');
-    const status = document.getElementById('chunk-upload-status');
-    const barFill = document.getElementById('chunk-upload-bar-fill');
-    if (!button || !picker || !destination || !status || button.dataset.ready) return;
-    button.dataset.ready = '1';
-    const token = {CHUNK_UPLOAD_TOKEN!r};
-    const chunkSize = 4 * 1024 * 1024;
-    const setBar = (pct) => {{
-      if (barFill) barFill.style.width = `${{Math.max(0, Math.min(100, pct))}}%`;
-    }};
-    const request = async (url, options, retries = 5) => {{
-      let lastError;
-      for (let attempt = 0; attempt < retries; attempt++) {{
-        try {{
-          const response = await fetch(url, options);
-          if (!response.ok) {{
-            let message = `HTTP ${{response.status}}`;
-            try {{ message = (await response.json()).detail || message; }} catch (_) {{}}
-            throw new Error(message);
-          }}
-          return await response.json();
-        }} catch (error) {{
-          lastError = error;
-          if (attempt + 1 < retries) await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
-        }}
-      }}
-      throw lastError;
-    }};
-    button.addEventListener('click', async () => {{
-      if (!picker.files.length) {{ status.textContent = 'Выберите файл.'; return; }}
-      button.disabled = true;
-      setBar(0);
-      try {{
-        for (const file of picker.files) {{
-          status.textContent = `Подготовка: ${{file.name}}`;
-          const headers = {{'Content-Type': 'application/json', 'X-Upload-Token': token}};
-          const started = await request('/chunk-upload/start', {{
-            method: 'POST', headers,
-            body: JSON.stringify({{name: file.name, size: file.size, destination: destination.value}})
-          }});
-          const total = Math.ceil(file.size / chunkSize);
-          for (let index = 0; index < total; index++) {{
-            const begin = index * chunkSize;
-            const chunk = file.slice(begin, Math.min(begin + chunkSize, file.size));
-            await request(`/chunk-upload/chunk/${{started.upload_id}}/${{index}}`, {{
-              method: 'POST',
-              headers: {{'Content-Type': 'application/octet-stream', 'X-Upload-Token': token}},
-              body: chunk
-            }});
-            const percent = Math.round(Math.min(begin + chunk.size, file.size) / file.size * 100);
-            setBar(percent);
-            status.textContent = `${{file.name}}: ${{percent}}% (${{index + 1}}/${{total}} частей)`;
-          }}
-          const finished = await request(`/chunk-upload/finish/${{started.upload_id}}`, {{
-            method: 'POST', headers: {{'X-Upload-Token': token}}
-          }});
-          setBar(100);
-          status.textContent = `✅ Готово: ${{finished.path}}`;
-        }}
-        picker.value = '';
-      }} catch (error) {{
-        status.textContent = `❌ Ошибка загрузки: ${{error.message}}`;
-      }} finally {{
-        button.disabled = false;
-      }}
-    }});
-  }};
-  setTimeout(init, 300);
-  setTimeout(init, 1500);
-  new MutationObserver(init).observe(document.body, {{childList: true, subtree: true}});
-}}
-"""
-
-# Создание интерфейса Gradio
-with gr.Blocks(title="ComfyUI RunPod Control Panel", theme=gr.themes.Default(primary_hue="orange", secondary_hue="slate")) as demo:
-    gr.Markdown("# 🚀 ComfyUI RunPod Control Panel")
-    top_status_banner = gr.HTML(value=get_top_status_banner_html())
-
-    with gr.Tabs():
-        # Вкладка 1: Управление и логи
-        with gr.TabItem("📊 Управление и мониторинг"):
-            with gr.Row():
-                with gr.Column(scale=1):
-                    gr.Markdown("### 🔌 Статус ComfyUI")
-                    status_indicator = gr.Textbox(label="Текущее состояние", value="Загрузка...", interactive=False)
-                    pid_indicator = gr.Textbox(label="Информация о процессе", value="Загрузка...", interactive=False)
-                    
-                    gr.Markdown("### ⚙️ Параметры запуска")
-                    comfy_args = gr.Textbox(
-                        label="Аргументы командной строки", 
-                        value=DEFAULT_COMFY_ARGS
-                    )
-                    
-                    with gr.Row():
-                        btn_start = gr.Button("▶️ Запустить", variant="primary")
-                        btn_restart = gr.Button("🔁 Restart", variant="secondary")
-                        btn_stop = gr.Button("⏹️ Остановить", variant="stop")
-                    
-                    with gr.Row():
-                        btn_install = gr.Button("🚀 Установить ComfyUI с нуля", variant="secondary")
-                        btn_free_vram = gr.Button("⚡ Освободить VRAM", variant="secondary")
-                        btn_refresh = gr.Button("🔄 Обновить статус")
-                    vram_status_md = gr.Markdown("")
-                    
-                with gr.Column(scale=2):
-                    gr.Markdown("### 📈 Ресурсы системы")
-                    system_stats_box = gr.HTML(value="Загрузка статистики ресурсов...")
-                    
-            gr.Markdown("### 📝 Лог консоли ComfyUI")
-            with gr.Row():
-                lines_slider = gr.Slider(minimum=10, maximum=500, value=100, step=10, label="Показывать последних строк")
-                btn_refresh_logs = gr.Button("🔄 Обновить лог")
-            log_output = gr.TextArea(
-                label="Логи (comfyui.log)", 
-                value="Нажмите кнопку Обновить лог", 
-                interactive=False, 
-                autofocus=False,
-                lines=15
-            )
-
-        # Вкладка 2: Output — Галерея, метаданные PNG, 1-клик скачивание и умный ZIP
-        with gr.TabItem("🎞️ Output"):
-            initial_gallery, initial_videos, initial_gallery_status = build_filtered_output_gallery("", "Последние 50")
-
-            with gr.Row():
-                output_search = gr.Textbox(
-                    label="Поиск по имени / префиксу",
-                    placeholder="например: qwen_image_2.1",
-                    scale=3,
-                )
-                output_limit = gr.Dropdown(
-                    label="Показывать / упаковать",
-                    choices=OUTPUT_LIMIT_CHOICES,
-                    value="Последние 50",
-                    scale=2,
-                )
-                btn_output_refresh = gr.Button("🔄 Обновить", variant="secondary", scale=1)
-
-            with gr.Row():
-                output_selected_download_file = gr.DownloadButton(
-                    label="⬇️ Скачать выбранный файл",
-                    value=None,
-                    variant="primary",
-                    interactive=False,
-                )
-                btn_output_delete_selected = gr.Button("🗑️ Удалить выбранный", variant="stop")
-                btn_output_build_zip = gr.Button("📦 Собрать ZIP (по фильтру)", variant="secondary")
-                output_all_download_file = gr.DownloadButton(
-                    label="⬇️ Скачать готовый ZIP",
-                    value=None,
-                    variant="primary",
-                )
-
-            output_listing_status = gr.Markdown(initial_gallery_status)
-            output_all_download_status = gr.Markdown("")
-
-            with gr.Row():
-                with gr.Column(scale=3):
-                    output_gallery = gr.Gallery(
-                        value=initial_gallery,
-                        label="Результаты генерации — новые первыми",
-                        columns=4,
-                        rows=3,
-                        height="auto",
-                        object_fit="cover",
-                        show_label=False,
-                        allow_preview=True,
-                        preview=False,
-                    )
-                with gr.Column(scale=2):
-                    selected_output_file = gr.Textbox(label="Выбранный файл", interactive=False)
-                    output_preview_status = gr.Markdown("Нажмите на изображение или видео для просмотра метаданных и скачивания.")
-                    output_preview_full = gr.Image(label="Предпросмотр", visible=False, interactive=False)
-                    output_preview_video = gr.Video(label="Предпросмотр видео", visible=False, interactive=False)
-
-            gr.Markdown("### 🎬 Видео")
-            output_video_table = gr.Dataframe(
-                headers=["Путь", "Размер", "Дата"],
-                datatype=["str", "str", "str"],
-                value=initial_videos,
-                label="Видео-файлы — новые сверху",
-                interactive=False,
-                type="array",
-            )
-
-            with gr.Accordion("🧹 Очистка output (удаление по фильтру или всего)", open=False):
-                output_clear_confirm = gr.Checkbox(
-                    label="Подтверждаю: удалить все файлы, попадающие под текущий фильтр и лимит",
-                    value=False,
-                )
-                btn_output_clear = gr.Button("🗑️ Очистить выбранные фильтром файлы", variant="stop")
-                output_clear_status = gr.Markdown("")
-
-        # Вкладка 3: Загрузчик моделей
-        with gr.TabItem("📥 Загрузчик моделей"):
-            secret_status = gr.Markdown(get_secret_status())
-            gr.Markdown(
-                "Ключи читаются из RunPod Secrets / environment variables или локального "
-                "`.env.secrets` и никогда не передаются в браузер. После изменения "
-                "секретов перезапустите Pod."
-            )
-            btn_refresh_secrets = gr.Button("🔄 Проверить Secrets")
-            
-            gr.Markdown("---")
-            gr.Markdown("### Загрузка новой модели")
-            with gr.Row():
-                model_url = gr.Textbox(
-                    label="URL модели (Прямая ссылка Hugging Face/Civitai)", 
-                    placeholder="https://huggingface.co/..."
-                )
-                custom_filename = gr.Textbox(
-                    label="Имя файла модели (опционально)", 
-                    placeholder="model.safetensors"
-                )
-            
-            # Получение списка папок
-            folders = ["Автоопределение (Auto-detect)"] + list_model_folders()
-            dest_folder = gr.Dropdown(
-                choices=folders, 
-                value="Автоопределение (Auto-detect)", 
-                label="Целевая папка (models/...)"
-            )
-            
-            with gr.Row():
-                btn_download = gr.Button("⬇️ Начать загрузку", variant="primary")
-                btn_cancel_download1 = gr.Button("⏹️ Отменить загрузку", variant="stop")
-            download_status = gr.Markdown("")
-
-            gr.Markdown("---")
-            gr.Markdown("### Пакетная загрузка из TXT")
-            batch_txt_file = gr.File(
-                label="TXT-файл: URL и опциональный --тип на каждой строке",
-                file_types=[".txt"],
-                type="filepath",
-            )
-            gr.Markdown(
-                """
-                Формат строк: `URL`, `URL --vae`, `URL --loras`, `URL --checkpoints`, `URL --diffusion_models`, `URL --text_encoders`, `URL --clip_vision`, `URL --controlnet`, `URL --upscale_models`, `URL --embeddings`.
-                Без флага папка определяется автоматически.
-                """
-            )
-            with gr.Row():
-                batch_parallel_count = gr.Slider(
-                    minimum=1,
-                    maximum=4,
-                    value=1,
-                    step=1,
-                    label="Параллельных загрузок",
-                )
-                btn_batch_download = gr.Button("⬇️ Скачать список", variant="primary")
-                btn_cancel_download2 = gr.Button("⏹️ Отменить загрузку", variant="stop")
-            batch_download_status = gr.Markdown("")
-            
-            gr.Markdown("### 📋 Прогресс и логи скачивания")
-            download_progress_indicator = gr.HTML(value=get_download_progress_html())
-            btn_refresh_dl = gr.Button("🔄 Обновить лог скачивания")
-            dl_log_output = gr.TextArea(
-                label="Лог comfy_model_downloader.sh", 
-                value="Лог пуст", 
-                interactive=False,
-                lines=10
-            )
-
-        # Вкладка: Браузер шаблонов ComfyUI + скачивание моделей в 1 клик
-        with gr.TabItem("📚 Шаблоны"):
-            gr.Markdown(
-                "### Каталог шаблонов (официальные ComfyUI + база API SQLite)\n"
-                "Ищите шаблоны по названию/модели, фильтруйте по типу (изображение, видео, аудио, 3D), "
-                "сортируйте по дате выхода и скачивайте недостающие модели в один клик."
-            )
-            init_tpl_rows, init_tpl_summary = refresh_templates_browser()
-            with gr.Row():
-                tpl_search = gr.Textbox(
-                    label="Поиск (название, модель, тег)",
-                    placeholder="например: Qwen, Flux, LTX, Wan, Upscale...",
-                    scale=3,
-                )
-                tpl_type_filter = gr.Dropdown(
-                    label="Тип",
-                    choices=template_browser.TYPE_FILTER_CHOICES,
-                    value="Все типы",
-                    scale=2,
-                )
-                tpl_source_filter = gr.Dropdown(
-                    label="Источник",
-                    choices=template_browser.SOURCE_FILTER_CHOICES,
-                    value="Все источники",
-                    scale=2,
-                )
-                tpl_sort = gr.Dropdown(
-                    label="Сортировка",
-                    choices=template_browser.SORT_CHOICES,
-                    value="📅 Новые сверху (по дате)",
-                    scale=2,
-                )
-                btn_tpl_refresh = gr.Button("🔄", variant="secondary", scale=1)
-
-            with gr.Row():
-                tpl_hide_cloud = gr.Checkbox(
-                    label="Скрыть платные облачные API-шаблоны без локальных моделей",
-                    value=True,
-                )
-                tpl_summary_md = gr.Markdown(init_tpl_summary)
-
-            tpl_table = gr.Dataframe(
-                headers=["Ключ", "Название", "Тип", "Дата", "Моделей", "Источник"],
-                datatype=["str", "str", "str", "str", "str", "str"],
-                value=init_tpl_rows,
-                label="Нажмите на строку, чтобы увидеть список моделей и скачать их",
-                interactive=False,
-                type="array",
-            )
-
-            tpl_selected_key = gr.Textbox(label="Выбранный шаблон", interactive=False, visible=False)
-            tpl_detail_md = gr.Markdown("Выберите шаблон в таблице выше.")
-            tpl_models_table = gr.Dataframe(
-                headers=["Статус", "Папка (models/…)", "Файл модели", "URL"],
-                datatype=["str", "str", "str", "str"],
-                value=[],
-                label="Модели выбранного шаблона",
-                interactive=False,
-                type="array",
-            )
-            tpl_models_selector = gr.CheckboxGroup(
-                label="Отметьте модели для скачивания (по умолчанию выбраны все отсутствующие)",
-                choices=[],
-                value=[],
-            )
-            with gr.Row():
-                tpl_parallel_slider = gr.Slider(
-                    minimum=1, maximum=4, value=2, step=1,
-                    label="Потоков загрузки",
-                    scale=2,
-                )
-                btn_tpl_download = gr.Button("⬇️ Скачать отмеченные модели", variant="primary", scale=2)
-                btn_tpl_cancel = gr.Button("⏹️ Отменить", variant="stop", scale=1)
-                btn_tpl_save_wf = gr.Button("📄 Сохранить workflow в ComfyUI", variant="secondary", scale=2)
-            tpl_action_status = gr.Markdown("")
-            tpl_dl_progress_html = gr.HTML(value=get_download_progress_html())
-
-        # Вкладка 4: Единый менеджер моделей и очистка кэша
-        with gr.TabItem("🧠 Модели и кэш"):
-            gr.Markdown(
-                "### Управление моделями (`ComfyUI/models`)\n"
-                "Единый список всех весов с поиском, сортировкой по размеру и мультивыбором для удаления."
-            )
-            init_m_rows, init_m_cb, init_m_summary, init_m_sel = refresh_models_view()
-            with gr.Row():
-                models_search = gr.Textbox(
-                    label="Поиск по имени / URL",
-                    placeholder="например: qwen, flux, lora...",
-                    scale=3,
-                )
-                models_source_filter = gr.Dropdown(
-                    label="Источник",
-                    choices=["Все", "Только загрузчик", "Найденные на диске"],
-                    value="Все",
-                    scale=2,
-                )
-                models_folder_filter = gr.Dropdown(
-                    label="Папка",
-                    choices=["Все папки"] + list_model_folders(),
-                    value="Все папки",
-                    scale=2,
-                )
-                models_sort = gr.Dropdown(
-                    label="Сортировка",
-                    choices=["Самые тяжёлые", "Новые сверху", "По имени"],
-                    value="Самые тяжёлые",
-                    scale=2,
-                )
-                btn_models_refresh = gr.Button("🔄", variant="secondary", scale=1)
-
-            models_summary_md = gr.Markdown(init_m_summary)
-            models_table = gr.Dataframe(
-                headers=["Путь (models/…)", "Источник", "Размер", "Дата", "URL"],
-                datatype=["str", "str", "str", "str", "str"],
-                value=init_m_rows,
-                label="Модели на диске",
-                interactive=False,
-                type="array",
-            )
-
-            gr.Markdown("#### 🗑️ Мультивыбор для удаления")
-            models_delete_selector = gr.CheckboxGroup(
-                label="Отметьте модели для удаления",
-                choices=init_m_cb.get("choices", []),
-                value=[],
-            )
-            models_selection_md = gr.Markdown(init_m_sel)
-            with gr.Row():
-                btn_models_select_all = gr.Button("☑️ Выбрать все видимые", variant="secondary")
-                btn_models_clear_sel = gr.Button("Снять выбор", variant="secondary")
-                models_delete_hf_cache = gr.Checkbox(
-                    label="Также очистить HF cache репозитория",
-                    value=True,
-                )
-                btn_models_delete_selected = gr.Button("❌ Удалить выбранные", variant="stop")
-            models_action_status = gr.Markdown("")
-
-            gr.Markdown("---")
-            gr.Markdown("### 🧹 Анализ и очистка кэша (`/workspace/.cache` и временные ZIP)")
-            init_cache_rows, init_cache_summary = get_cache_overview()
-            cache_table = gr.Dataframe(
-                headers=["Кэш", "Путь", "Размер"],
-                datatype=["str", "str", "str"],
-                value=init_cache_rows,
-                interactive=False,
-                type="array",
-            )
-            cache_summary_md = gr.Markdown(init_cache_summary)
-            cache_targets_cb = gr.CheckboxGroup(
-                label="Выберите кэши для очистки",
-                choices=[label for label, _ in _get_cache_targets()],
-                value=["Временные ZIP-архивы панели"],
-            )
-            with gr.Row():
-                btn_cache_refresh = gr.Button("🔄 Обновить размеры кэша", variant="secondary")
-                btn_cache_clear = gr.Button("🧹 Очистить выбранные кэши", variant="stop")
-            cache_action_status = gr.Markdown("")
-
-        # Вкладка 5: Улучшенный файловый менеджер /workspace
-        with gr.TabItem("🗂️ Workspace"):
-            initial_ws_path, initial_ws_rows, initial_ws_status = list_workspace_files_filtered("", "")
-
-            # Быстрые закладки (1 клик)
-            with gr.Row():
-                btn_ws_root = gr.Button("🏠 /workspace", size="sm")
-                btn_ws_models = gr.Button("📂 models", size="sm")
-                btn_ws_output = gr.Button("📂 output", size="sm")
-                btn_ws_input = gr.Button("📂 input", size="sm")
-                btn_ws_templates = gr.Button("📂 template_apis", size="sm")
-                btn_ws_workflows = gr.Button("📂 workflows", size="sm")
-                btn_ws_cache = gr.Button("📂 .cache", size="sm")
-                btn_ws_up = gr.Button("⬆️ Вверх", size="sm")
-                btn_ws_refresh = gr.Button("🔄", size="sm")
-
-            with gr.Row():
-                workspace_path = gr.Textbox(label="Путь от /workspace", value=initial_ws_path, scale=3)
-                workspace_search = gr.Textbox(label="Фильтр в папке", placeholder="имя файла...", scale=2)
-                selected_workspace_entry = gr.Textbox(label="Выбрано", interactive=False, scale=2)
-
-            workspace_table = gr.Dataframe(
-                headers=["Имя", "Тип", "Размер", "Изменен"],
-                datatype=["str", "str", "str", "str"],
-                value=initial_ws_rows,
-                label="Клик по папке сразу открывает её; клик по файлу выбирает и открывает текстовые файлы в редакторе ниже",
-                interactive=False,
-                type="array",
-            )
-            workspace_status = gr.Markdown(initial_ws_status)
-
-            with gr.Row():
-                workspace_direct_download = gr.DownloadButton(
-                    label="⬇️ Скачать файл (1 клик)",
-                    value=None,
-                    variant="primary",
-                    interactive=False,
-                )
-                btn_workspace_download_zip = gr.Button("📦 Упаковать папку в ZIP", variant="secondary")
-                workspace_download_file = gr.DownloadButton(
-                    label="⬇️ Скачать готовый ZIP",
-                    value=None,
-                    variant="primary",
-                )
-                btn_workspace_delete = gr.Button("❌ Удалить выбранное", variant="stop")
-            workspace_download_status = gr.Markdown("")
-
-            with gr.Row():
-                workspace_rename_input = gr.Textbox(label="Новое имя (для переименования)", placeholder="new-name.json", scale=2)
-                btn_workspace_rename = gr.Button("✏️ Переименовать", scale=1)
-                workspace_new_folder = gr.Textbox(label="Новая папка", placeholder="folder-name", scale=2)
-                btn_workspace_mkdir = gr.Button("📁 Создать папку", scale=1)
-
-            with gr.Accordion("📝 Просмотр / редактирование текстового файла (.json, .txt, .log, .yaml)", open=False):
-                workspace_editor_status = gr.Markdown("Кликните на текстовый или JSON файл в таблице выше.")
-                workspace_editor_text = gr.TextArea(
-                    label="Содержимое файла",
-                    value="",
-                    lines=14,
-                    interactive=True,
-                )
-                btn_workspace_save_text = gr.Button("💾 Сохранить изменения", variant="primary")
-
-            with gr.Row():
-                workspace_upload = gr.File(
-                    label="Быстрая загрузка небольших файлов в текущую папку",
-                    file_count="multiple",
-                    type="filepath",
-                )
-                btn_workspace_upload = gr.Button("⬆️ Загрузить", variant="primary")
-
-            with gr.Accordion("🚚 Надежная загрузка больших файлов (частями по 4 MB)", open=False):
-                gr.HTML(
-                    """
-                    <div style="padding:12px;border:1px solid var(--border-color-primary);border-radius:8px">
-                      <label>Папка назначения от /workspace</label>
-                      <input id="chunk-upload-destination" value="ComfyUI/input"
-                             style="display:block;width:100%;margin:6px 0 10px;padding:8px" />
-                      <input id="chunk-upload-files" type="file" multiple style="display:block;margin-bottom:10px" />
-                      <button id="chunk-upload-button" class="lg primary svelte-cmf5ev">⬆️ Загрузить частями</button>
-                      <div style="width:100%;height:8px;background:var(--border-color-primary);border-radius:4px;overflow:hidden;margin-top:10px">
-                        <div id="chunk-upload-bar-fill" style="width:0%;height:100%;background:linear-gradient(90deg,#f97316,#22c55e);transition:width .25s ease"></div>
-                      </div>
-                      <div id="chunk-upload-status" style="margin-top:8px">Файл будет передаваться частями по 4 MB.</div>
-                    </div>
-                    """
-                )
-
-            with gr.Accordion("💻 Terminal", open=False):
-                workspace_command = gr.Textbox(label="Команда", placeholder="ls -lah")
-                btn_workspace_command = gr.Button("▶️ Выполнить", variant="primary")
-                workspace_terminal_output = gr.TextArea(
-                    label="Вывод",
-                    value="",
-                    interactive=False,
-                    lines=12,
-                )
-
-        # Вкладка 6: Установка кастомных нод
-        with gr.TabItem("🧩 Установка Custom Nodes"):
-            gr.Markdown("### Установка расширений (Custom Nodes) по ссылке Git")
-            with gr.Row():
-                node_git_url = gr.Textbox(
-                    label="URL репозитория ноды на GitHub/GitLab",
-                    placeholder="https://github.com/..."
-                )
-                btn_install_node = gr.Button("🚀 Установить ноду", variant="primary")
-            
-            gr.Markdown("---")
-            gr.Markdown("### ✨ Предустановки популярных расширений")
-            with gr.Row():
-                btn_install_sparkvsr = gr.Button("🔥 Установить SparkVSR + VideoHelperSuite (Upscaler)", variant="secondary")
-                btn_install_seedvr2 = gr.Button("🌱 Установить / обновить SeedVR2 Video Upscaler", variant="secondary")
-            
-            node_install_status = gr.Markdown("")
-            
-            gr.Markdown("### 📋 Лог установки нод")
-            btn_refresh_node_log = gr.Button("🔄 Обновить лог ноды")
-            node_log_output = gr.TextArea(
-                label="Лог консоли установки нод",
-                value="Лог пуст",
-                interactive=False,
-                lines=15
-            )
-
-        # Вкладка 8: Пакетная генерация (серверный Batch Prompt Runner)
-        with gr.TabItem("📦 Пакетная генерация"):
-            gr.Markdown(
-                "### Пакетная отправка промптов в локальный ComfyUI (`127.0.0.1:8188`)\n"
-                "Работает прямо на сервере RunPod — можно закрыть браузер, очередь продолжит выполняться. "
-                "Результаты сохраняются в `ComfyUI/output` (доступны во вкладке **🎞️ Output**)."
-            )
-            batch_initial_choices = list_batch_workflow_choices()
-            batch_initial_wf = batch_initial_choices[0][1] if batch_initial_choices else None
-            batch_initial_nodes_upd, batch_initial_prefix, batch_initial_wf_status = (
-                load_batch_workflow_from_path(batch_initial_wf)
-            )
-
-            with gr.Row():
-                with gr.Column(scale=1):
-                    with gr.Row():
-                        batch_wf_dropdown = gr.Dropdown(
-                            label="API Workflow (шаблоны RunPod и локальные JSON)",
-                            choices=batch_initial_choices,
-                            value=batch_initial_wf,
-                            scale=4,
-                        )
-                        btn_batch_refresh_wf = gr.Button("🔄", scale=1)
-                    btn_batch_fetch_latest = gr.Button(
-                        "📥 Взять последний workflow из ComfyUI (/history)",
-                        variant="secondary",
-                    )
-                    batch_wf_upload = gr.File(
-                        label="Или загрузить свой API Workflow (.json)",
-                        file_types=[".json"],
-                        type="filepath",
-                    )
-                    batch_wf_status = gr.Markdown(batch_initial_wf_status)
-                    batch_node_dropdown = gr.Dropdown(
-                        label="Целевой узел промпта (автовыбор ⭐)",
-                        choices=batch_initial_nodes_upd.get("choices", []),
-                        value=batch_initial_nodes_upd.get("value"),
-                    )
-                    batch_prefix_input = gr.Textbox(
-                        label="Префикс имени файла (необязательно, заменяет filename_prefix)",
-                        value=batch_initial_prefix,
-                        placeholder="например: flux_batch",
-                    )
-                    with gr.Row():
-                        batch_sequential = gr.Checkbox(
-                            label="Последовательно (ждать каждый кадр + превью)",
-                            value=True,
-                        )
-                        batch_random_seed = gr.Checkbox(
-                            label="Случайный seed для каждого промпта",
-                            value=True,
-                        )
-                    with gr.Row():
-                        batch_repeats = gr.Slider(
-                            minimum=1, maximum=10, value=1, step=1,
-                            label="Повторов на каждый промпт",
-                            scale=2,
-                        )
-                        batch_auto_zip = gr.Checkbox(
-                            label="Авто-ZIP по завершении (доступен во вкладке Output)",
-                            value=False,
-                            scale=2,
-                        )
-                    batch_prompts_file = gr.File(
-                        label="Загрузить промпты из .txt (по одному на строку)",
-                        file_types=[".txt"],
-                        type="filepath",
-                    )
-                    batch_prompts_box = gr.Textbox(
-                        label="Список промптов (каждая непустая строка = отдельная генерация)",
-                        lines=8,
-                        placeholder="a cinematic photo of a red fox in snowy forest\ncyberpunk street at night, neon reflections, rain",
-                    )
-                    batch_action_status = gr.Markdown("")
-                    with gr.Row():
-                        btn_batch_start = gr.Button("🚀 Запустить пакет", variant="primary")
-                        btn_batch_stop = gr.Button("⏹️ Остановить", variant="stop")
-                        batch_interrupt_cb = gr.Checkbox(
-                            label="Прервать текущий кадр (/interrupt)",
-                            value=False,
-                        )
-
-                with gr.Column(scale=1):
-                    batch_progress_html = gr.HTML(value=get_batch_progress_html())
-                    batch_preview_image = gr.Image(
-                        label="Последнее сгенерированное изображение",
-                        type="filepath",
-                        interactive=False,
-                        height=360,
-                    )
-                    batch_last_prompt_md = gr.Markdown("")
-                    batch_queue_table = gr.Dataframe(
-                        headers=["#", "Статус", "Промпт", "Детали"],
-                        datatype=["number", "str", "str", "str"],
-                        value=[],
-                        label="Очередь пакетной генерации",
-                        interactive=False,
-                        type="array",
-                    )
-                    batch_log_box = gr.Textbox(
-                        label="Лог пакетной генерации",
-                        lines=8,
-                        interactive=False,
-                    )
-
-    # Автообновление статуса и ресурсов каждые 5 секунд
-    auto_refresh_timer = gr.Timer(value=5)
-    archive_refresh_timer = gr.Timer(value=2)
-
-    def periodic_status_update():
-        status, pid = get_comfy_status()
-        stats = get_system_stats()
-        banner = get_top_status_banner_html()
-        return status, pid, stats, banner
-
-    auto_refresh_timer.tick(
-        periodic_status_update,
-        outputs=[status_indicator, pid_indicator, system_stats_box, top_status_banner],
-    )
-
-    # Автообновление логов и прогресса скачивания / пакетной генерации
-    log_refresh_timer = gr.Timer(value=3)
-
-    def periodic_log_update(num_lines):
-        b_prog, b_rows, b_logs, b_img, b_prompt = refresh_batch_ui()
-        dl_prog = get_download_progress_html()
-        return (
-            read_logs(num_lines),
-            get_download_logs(),
-            get_node_logs(),
-            dl_prog,
-            dl_prog,
-            b_prog,
-            b_rows,
-            b_logs,
-            b_img,
-            b_prompt,
-        )
-
-    log_refresh_timer.tick(
-        periodic_log_update,
-        inputs=[lines_slider],
-        outputs=[
-            log_output,
-            dl_log_output,
-            node_log_output,
-            download_progress_indicator,
-            tpl_dl_progress_html,
-            batch_progress_html,
-            batch_queue_table,
-            batch_log_box,
-            batch_preview_image,
-            batch_last_prompt_md,
-        ],
-    )
-
-    # Браузер шаблонов
-    _tpl_filter_inputs = [tpl_search, tpl_type_filter, tpl_source_filter, tpl_hide_cloud, tpl_sort]
-    tpl_search.submit(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
-    tpl_type_filter.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
-    tpl_source_filter.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
-    tpl_hide_cloud.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
-    tpl_sort.change(refresh_templates_browser, inputs=_tpl_filter_inputs, outputs=[tpl_table, tpl_summary_md])
-    btn_tpl_refresh.click(
-        lambda q, t, s, h, o: refresh_templates_browser(q, t, s, h, o, force_reload=True),
-        inputs=_tpl_filter_inputs,
-        outputs=[tpl_table, tpl_summary_md],
-    )
-    tpl_table.select(
-        select_template_row,
-        inputs=[tpl_table],
-        outputs=[tpl_selected_key, tpl_detail_md, tpl_models_table, tpl_models_selector],
-    )
-    btn_tpl_download.click(
-        download_selected_template_models,
-        inputs=[tpl_selected_key, tpl_models_selector, tpl_parallel_slider],
-        outputs=[tpl_action_status],
-    )
-    btn_tpl_cancel.click(cancel_download, outputs=[tpl_action_status])
-    btn_tpl_save_wf.click(
-        save_selected_template_workflow,
-        inputs=[tpl_selected_key],
-        outputs=[tpl_action_status],
-    )
-
-    btn_batch_refresh_wf.click(
-        refresh_batch_workflows,
-        outputs=[batch_wf_dropdown, batch_node_dropdown, batch_prefix_input, batch_wf_status],
-    )
-    btn_batch_fetch_latest.click(
-        fetch_latest_workflow_into_batch,
-        outputs=[batch_node_dropdown, batch_prefix_input, batch_wf_status],
-    )
-    batch_wf_dropdown.change(
-        load_batch_workflow_from_path,
-        inputs=[batch_wf_dropdown],
-        outputs=[batch_node_dropdown, batch_prefix_input, batch_wf_status],
-    )
-    batch_wf_upload.change(
-        load_batch_workflow_from_upload,
-        inputs=[batch_wf_upload],
-        outputs=[batch_node_dropdown, batch_prefix_input, batch_wf_status],
-    )
-    batch_prompts_file.change(
-        load_batch_prompts_file,
-        inputs=[batch_prompts_file],
-        outputs=[batch_prompts_box, batch_action_status],
-    )
-    btn_batch_start.click(
-        start_batch_from_panel,
-        inputs=[
-            batch_node_dropdown,
-            batch_prompts_box,
-            batch_sequential,
-            batch_random_seed,
-            batch_prefix_input,
-            batch_repeats,
-            batch_auto_zip,
-        ],
-        outputs=[batch_progress_html, batch_action_status],
-    )
-    btn_batch_stop.click(
-        stop_batch_from_panel,
-        inputs=[batch_interrupt_cb],
-        outputs=[batch_progress_html, batch_action_status],
-    )
-
-    def refresh_archive_jobs():
-        output_path, output_status = get_archive_job_result("output")
-        workspace_path_value, workspace_download_message = get_archive_job_result("workspace")
-        return (
-            workspace_path_value,
-            workspace_download_message,
-            output_path,
-            output_status,
-        )
-
-    archive_refresh_timer.tick(
-        refresh_archive_jobs,
-        outputs=[
-            workspace_download_file,
-            workspace_download_status,
-            output_all_download_file,
-            output_all_download_status,
-        ],
-    )
-
-    # Привязка логики к кнопкам Dashboard
-    btn_start.click(start_comfy, inputs=[comfy_args], outputs=[status_indicator])
-    btn_restart.click(restart_comfy, inputs=[comfy_args], outputs=[status_indicator])
-    btn_stop.click(stop_comfy, outputs=[status_indicator])
-    btn_install.click(run_installation, outputs=[status_indicator])
-    btn_free_vram.click(free_comfy_vram_from_panel, outputs=[vram_status_md])
-
-    # Output gallery (фильтры, PNG-метаданные, 1-клик скачивание, удаление, умный ZIP)
-    btn_output_refresh.click(
-        build_filtered_output_gallery,
-        inputs=[output_search, output_limit],
-        outputs=[output_gallery, output_video_table, output_listing_status],
-    )
-    output_search.submit(
-        build_filtered_output_gallery,
-        inputs=[output_search, output_limit],
-        outputs=[output_gallery, output_video_table, output_listing_status],
-    )
-    output_limit.change(
-        build_filtered_output_gallery,
-        inputs=[output_search, output_limit],
-        outputs=[output_gallery, output_video_table, output_listing_status],
-    )
-    output_gallery.select(
-        gallery_select_output_v2,
-        outputs=[selected_output_file, output_preview_full, output_preview_status, output_selected_download_file],
-    )
-    output_video_table.select(
-        video_table_select_output_v2,
-        inputs=[output_video_table],
-        outputs=[selected_output_file, output_preview_video, output_preview_status, output_selected_download_file],
-    )
-    btn_output_delete_selected.click(
-        delete_selected_output_file,
-        inputs=[selected_output_file, output_search, output_limit],
-        outputs=[
-            output_gallery,
-            output_video_table,
-            output_listing_status,
-            selected_output_file,
-            output_preview_full,
-            output_preview_status,
-            output_selected_download_file,
-        ],
-    )
-    btn_output_build_zip.click(
-        download_filtered_output_zip,
-        inputs=[output_search, output_limit],
-        outputs=[output_all_download_file, output_all_download_status],
-    )
-    btn_output_clear.click(
-        clear_output_files,
-        inputs=[output_clear_confirm, output_search, output_limit],
-        outputs=[output_gallery, output_video_table, output_listing_status, output_clear_status, output_clear_confirm],
-    )
-
-    def refresh_dashboard(num_lines):
-        status, pid = get_comfy_status()
-        stats = get_system_stats()
-        logs = read_logs(num_lines)
-        banner = get_top_status_banner_html()
-        return status, pid, stats, logs, banner
-
-    btn_refresh.click(
-        periodic_status_update,
-        outputs=[status_indicator, pid_indicator, system_stats_box, top_status_banner],
-    )
-    btn_refresh_logs.click(read_logs, inputs=[lines_slider], outputs=[log_output])
-
-    # Показываем только факт наличия Secrets, не их значения.
-    btn_refresh_secrets.click(get_secret_status, outputs=[secret_status])
-
-    # Скачивание моделей
-    btn_download.click(
-        run_download_model,
-        inputs=[model_url, dest_folder, custom_filename],
-        outputs=[download_status],
-    )
-    btn_batch_download.click(
-        run_download_batch,
-        inputs=[batch_txt_file, batch_parallel_count],
-        outputs=[batch_download_status],
-    )
-    btn_refresh_dl.click(get_download_logs, outputs=[dl_log_output])
-
-    def handle_cancel():
-        msg = cancel_download()
-        return msg, msg
-
-    btn_cancel_download1.click(handle_cancel, outputs=[download_status, batch_download_status])
-    btn_cancel_download2.click(handle_cancel, outputs=[download_status, batch_download_status])
-
-    # Единый менеджер моделей и кэша
-    _models_filter_inputs = [models_search, models_source_filter, models_folder_filter, models_sort]
-    _models_view_outputs = [models_table, models_delete_selector, models_summary_md, models_selection_md]
-
-    btn_models_refresh.click(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
-    models_search.submit(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
-    models_source_filter.change(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
-    models_folder_filter.change(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
-    models_sort.change(refresh_models_view, inputs=_models_filter_inputs, outputs=_models_view_outputs)
-
-    models_delete_selector.change(
-        summarize_selected_models,
-        inputs=[models_delete_selector],
-        outputs=[models_selection_md],
-    )
-    btn_models_select_all.click(
-        select_all_visible_models,
-        inputs=_models_filter_inputs,
-        outputs=[models_delete_selector, models_selection_md],
-    )
-    btn_models_clear_sel.click(
-        lambda: ([], "Выбрано для удаления: **0** файлов (0 B)"),
-        outputs=[models_delete_selector, models_selection_md],
-    )
-    btn_models_delete_selected.click(
-        delete_selected_models_multi,
-        inputs=[models_delete_selector, models_delete_hf_cache, *_models_filter_inputs],
-        outputs=[models_action_status, *_models_view_outputs],
-    )
-    btn_cache_refresh.click(get_cache_overview, outputs=[cache_table, cache_summary_md])
-    btn_cache_clear.click(
-        clear_selected_caches,
-        inputs=[cache_targets_cb],
-        outputs=[cache_table, cache_summary_md, cache_action_status],
-    )
-
-    # Улучшенный Workspace
-    _ws_nav_outputs = [
-        workspace_path,
-        workspace_table,
-        workspace_status,
-        selected_workspace_entry,
-        workspace_rename_input,
-        workspace_direct_download,
-        workspace_editor_text,
-        workspace_editor_status,
-    ]
-    workspace_table.select(
-        workspace_click_row,
-        inputs=[workspace_path, workspace_search, workspace_table],
-        outputs=_ws_nav_outputs,
-    )
-    workspace_path.submit(workspace_nav_view, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
-    workspace_search.submit(workspace_nav_view, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
-    btn_ws_refresh.click(workspace_nav_view, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
-    btn_ws_up.click(workspace_parent_nav, inputs=[workspace_path, workspace_search], outputs=_ws_nav_outputs)
-
-    btn_ws_root.click(lambda: workspace_nav_view(""), outputs=_ws_nav_outputs)
-    btn_ws_models.click(lambda: workspace_nav_view("ComfyUI/models"), outputs=_ws_nav_outputs)
-    btn_ws_output.click(lambda: workspace_nav_view("ComfyUI/output"), outputs=_ws_nav_outputs)
-    btn_ws_input.click(lambda: workspace_nav_view("ComfyUI/input"), outputs=_ws_nav_outputs)
-    btn_ws_templates.click(lambda: workspace_nav_view("ComfyUI/template_apis"), outputs=_ws_nav_outputs)
-    btn_ws_workflows.click(lambda: workspace_nav_view("ComfyUI/user/default/workflows"), outputs=_ws_nav_outputs)
-    btn_ws_cache.click(lambda: workspace_nav_view(".cache"), outputs=_ws_nav_outputs)
-
-    btn_workspace_download_zip.click(
-        workspace_download_selected,
-        inputs=[workspace_path, selected_workspace_entry],
-        outputs=[workspace_download_file, workspace_download_status],
-    )
-    btn_workspace_upload.click(
-        workspace_upload_files,
-        inputs=[workspace_path, workspace_upload],
-        outputs=[workspace_status, workspace_table],
-    )
-    btn_workspace_mkdir.click(
-        workspace_create_folder,
-        inputs=[workspace_path, workspace_new_folder],
-        outputs=[workspace_status, workspace_table],
-    )
-    btn_workspace_rename.click(
-        workspace_rename_selected,
-        inputs=[workspace_path, workspace_search, selected_workspace_entry, workspace_rename_input],
-        outputs=[workspace_status, workspace_table, selected_workspace_entry],
-    )
-    btn_workspace_delete.click(
-        workspace_delete_selected,
-        inputs=[workspace_path, selected_workspace_entry],
-        outputs=[workspace_status, workspace_table, selected_workspace_entry],
-    )
-    btn_workspace_save_text.click(
-        workspace_save_editor,
-        inputs=[workspace_path, selected_workspace_entry, workspace_editor_text],
-        outputs=[workspace_editor_status],
-    )
-    btn_workspace_command.click(
-        run_workspace_command,
-        inputs=[workspace_path, workspace_command],
-        outputs=[workspace_terminal_output],
-    )
-    workspace_command.submit(
-        run_workspace_command,
-        inputs=[workspace_path, workspace_command],
-        outputs=[workspace_terminal_output],
-    )
-
-    # Установка кастомных нод
-    btn_install_node.click(install_custom_node, inputs=[node_git_url], outputs=[node_install_status])
-    btn_install_sparkvsr.click(install_sparkvsr, outputs=[node_install_status])
-    btn_install_seedvr2.click(install_seedvr2, outputs=[node_install_status])
-    btn_refresh_node_log.click(get_node_logs, outputs=[node_log_output])
-
-    # Инициализация при загрузке страницы
-    demo.load(
-        fn=refresh_dashboard,
-        inputs=[lines_slider],
-        outputs=[status_indicator, pid_indicator, system_stats_box, log_output, top_status_banner],
-    )
-    demo.load(fn=None, js=CHUNK_UPLOADER_JS)
-
 if __name__ == "__main__":
-    auth = (_early_user, _early_pass)
-
-    # Запуск Gradio. Порт 7860 по умолчанию.
-    # Флаг share=True не рекомендуется запускать без пароля на публичных подах,
-    # но bind на 0.0.0.0 позволяет открыть веб-интерфейс через прокси-порт RunPod.
-    mounted_app = gr.mount_gradio_app(
-        panel_app,
-        demo,
-        path="/",
-        auth=auth,
-        allowed_paths=[FILE_MANAGER_ROOT, FILE_DOWNLOAD_DIR, OUTPUT_DIR],
-    )
-    uvicorn.run(mounted_app, host="0.0.0.0", port=7860)
+    uvicorn.run(panel_app, host="0.0.0.0", port=7860)

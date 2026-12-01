@@ -27,6 +27,7 @@ COPY runpod_startup.sh comfy_control_panel.py comfy_batch_engine.py \
      comfy_template_startup.py KRea.txt ./
 COPY templates_models.db* faq/templates_models.db* ./
 COPY docker/ /opt/runpod-scripts/docker/
+COPY static/ /opt/runpod-scripts/static/
 RUN python3 -m compileall -q /opt/runpod-scripts || true
 ENV COMFY_PREBUILT=1
 EXPOSE 7860 8188 22

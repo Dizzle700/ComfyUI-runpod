@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ComfyUI Runpod Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/vendor/alpine.min.js"></script>
+  <script src="/static/app.js"></script>
+</head>
+<body x-data="controlPanel()" x-init="init()">
+
+  <!-- Toast -->
+  <div x-show="toastMsg" x-transition x-cloak class="toast" :class="{ error: toastError }" x-text="toastMsg"></div>
+
+  <!-- Auth Gate -->
+  <template x-if="authChecked && !authenticated">
+    <div class="auth-screen">
+      <form class="auth-card" @submit.prevent="submitLogin()">
+        <div class="brand-mark"><span class="brand-dot"></span> ComfyUI Studio</div>
+        <h1>Вход в панель</h1>
+        <p>Защищённый доступ к управлению Pod, моделям и пакетной генерации.</p>
+        <div class="field">
+          <label>Логин (PANEL_USER)</label>
+          <input class="input" type="text" x-model="loginForm.username" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label>Пароль (PANEL_PASS)</label>
+          <input class="input" type="password" x-model="loginForm.password" autocomplete="current-password" required>
+        </div>
+        <div x-show="loginError" x-text="loginError" style="color:var(--crimson);font-size:12.5px;margin-bottom:14px"></div>
+        <button class="btn btn-gold" style="width:100%" type="submit" :disabled="loginBusy">
+          <span x-text="loginBusy ? 'Вход...' : 'Войти'"></span>
+        </button>
+      </form>
+    </div>
+  </template>
+
+  <!-- Main Workspace -->
+  <template x-if="authChecked && authenticated">
+    <div class="app-shell">
+
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-logo">
+          <div class="brand-mark" style="margin-bottom:4px"><span class="brand-dot"></span> ComfyUI</div>
+          <div class="title">Runpod Studio</div>
+          <div class="subtitle">Luxury Minimal UI</div>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-item" :class="{ active: tab === 'overview' }" @click="switchTab('overview')">
+            <span>Обзор</span>
+          </button>
+          <button class="nav-item" :class="{ active: tab === 'catalog' }" @click="switchTab('catalog')">
+            <span>Каталог шаблонов</span>
+            <span class="nav-badge" x-show="catalog.all_total" x-text="catalog.all_total"></span>
+          </button>
+          <button class="nav-item" :class="{ active: tab === 'batch' }" @click="switchTab('batch')">
+            <span>Пакетная генерация</span>
+            <span class="nav-badge" x-show="overview.batch.running" x-text="`${overview.batch.completed}/${overview.batch.total}`"></span>
+          </button>
+          <button class="nav-item" :class="{ active: tab === 'output' }" @click="switchTab('output')">
+            <span>Output</span>
+            <span class="nav-badge" x-show="output.total_images + output.total_videos" x-text="output.total_images + output.total_videos"></span>
+          </button>
+          <button class="nav-item" :class="{ active: tab === 'models' }" @click="switchTab('models')">
+            <span>Модели и кэш</span>
+            <span class="nav-badge" x-show="models.total_count" x-text="models.total_count"></span>
+          </button>
+          <button class="nav-item" :class="{ active: tab === 'workspace' }" @click="switchTab('workspace')">
+            <span>Workspace</span>
+          </button>
+          <button class="nav-item" :class="{ active: tab === 'extensions' }" @click="switchTab('extensions')">
+            <span>Расширения</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <a class="btn btn-gold" :href="comfyUiUrl()" target="_blank" rel="noopener">Открыть ComfyUI ↗</a>
+          <button class="btn btn-ghost" @click="logout()">Выйти (<span x-text="user"></span>)</button>
+        </div>
+      </aside>
+
+      <!-- Main Column -->
+      <div class="main-wrap">
+        <!-- Top Telemetry Bar -->
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="status-pill">
+              <span class="dot" :class="overview.comfy.running ? 'green' : 'red'"></span>
+              <span x-text="overview.comfy.running ? 'ComfyUI Active' : 'ComfyUI Stopped'"></span>
+            </div>
+            <button class="btn btn-sm" x-show="!overview.comfy.running" @click="comfyAction('start')">Запустить</button>
+            <button class="btn btn-sm" x-show="overview.comfy.running" @click="comfyAction('restart')">Перезапуск</button>
+            <button class="btn btn-sm btn-danger" x-show="overview.comfy.running" @click="comfyAction('stop')">Стоп</button>
+            <button class="btn btn-sm" x-show="overview.comfy.running" @click="comfyAction('free-vram')">Очистить VRAM</button>
+          </div>
+
+          <div class="topbar-right">
+            <div class="mini-meter tabular" x-show="overview.system.gpu.available">
+              <span>VRAM</span>
+              <div class="mini-bar">
+                <span :style="`width:${Math.min(100, (overview.system.gpu.mem_used_mb / (overview.system.gpu.mem_total_mb || 1)) * 100)}%`"></span>
+              </div>
+              <span x-text="`${(overview.system.gpu.mem_used_mb / 1024).toFixed(1)}/${(overview.system.gpu.mem_total_mb / 1024).toFixed(0)}G`"></span>
+            </div>
+            <div class="mini-meter tabular">
+              <span x-text="overview.system.disk.path"></span>
+              <div class="mini-bar">
+                <span :style="`width:${overview.system.disk.used_percent}%`"></span>
+              </div>
+              <span x-text="`${overview.system.disk.free_gb} GB free`"></span>
+            </div>
+            <button class="status-pill" style="cursor:pointer" @click="dlDrawerOpen = !dlDrawerOpen; loadDownloadsStatus()">
+              <span class="dot" :class="downloads.active ? 'gold' : ''"></span>
+              <span x-text="downloads.active ? `Загрузки ${downloads.completed}/${downloads.total}` : 'Загрузки'"></span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Tab Content -->
+        <main class="content">
+
+          <!-- 1. OVERVIEW -->
+          <section x-show="tab === 'overview'">
+            <div class="page-header">
+              <div>
+                <h2>Обзор системы</h2>
+                <p>Состояние ComfyUI, ресурсы GPU/RAM/диска и консоль в реальном времени.</p>
+              </div>
+              <div class="row">
+                <button class="btn" @click="loadOverview(); loadComfyLogs()">Обновить</button>
+              </div>
+            </div>
+
+            <div class="grid-4" style="margin-bottom:18px">
+              <div class="card">
+                <div class="card-title">GPU</div>
+                <div class="stat-value tabular" x-text="overview.system.gpu.available ? `${overview.system.gpu.util_percent}%` : 'Нет GPU'"></div>
+                <div class="stat-sub" x-text="overview.system.gpu.available ? `${overview.system.gpu.name} · ${overview.system.gpu.temp_c}°C` : 'CPU режим'"></div>
+              </div>
+              <div class="card">
+                <div class="card-title">VRAM</div>
+                <div class="stat-value tabular" x-text="overview.system.gpu.available ? `${(overview.system.gpu.mem_used_mb / 1024).toFixed(1)} GB` : '—'"></div>
+                <div class="stat-sub" x-text="overview.system.gpu.available ? `из ${(overview.system.gpu.mem_total_mb / 1024).toFixed(1)} GB` : 'nvidia-smi недоступен'"></div>
+              </div>
+              <div class="card">
+                <div class="card-title">RAM / CPU</div>
+                <div class="stat-value tabular" x-text="`${overview.system.ram.used_gb} / ${overview.system.ram.total_gb} GB`"></div>
+                <div class="stat-sub tabular" x-text="`CPU ${overview.system.cpu_percent}% · RAM ${overview.system.ram.percent}%`"></div>
+              </div>
+              <div class="card">
+                <div class="card-title">Хранилище</div>
+                <div class="stat-value tabular" x-text="`${overview.system.disk.free_gb} GB`"></div>
+                <div class="stat-sub tabular" x-text="`свободно из ${overview.system.disk.total_gb} GB (${overview.system.disk.path})`"></div>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-bottom:18px">
+              <div class="card">
+                <div class="card-title">Управление ComfyUI</div>
+                <div class="field">
+                  <label>Аргументы запуска</label>
+                  <input class="input mono" x-model="comfyArgs">
+                </div>
+                <div class="row">
+                  <button class="btn btn-gold" @click="comfyAction('start')">Запустить</button>
+                  <button class="btn" @click="comfyAction('restart')">Перезапустить</button>
+                  <button class="btn btn-danger" @click="comfyAction('stop')">Остановить</button>
+                  <button class="btn" @click="comfyAction('free-vram')">Освободить VRAM</button>
+                  <button class="btn" x-show="!overview.comfy.prebuilt" @click="comfyAction('install')">Обновить ComfyUI</button>
+                </div>
+                <div class="stat-sub" style="margin-top:12px" x-text="`${overview.comfy.status_text} · ${overview.comfy.pid}`"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-title">Токены и окружение</div>
+                <div class="row" style="gap:8px">
+                  <template x-for="(ok, name) in overview.secrets" :key="name">
+                    <span class="badge" :class="ok ? 'badge-green' : 'badge-dim'" x-text="`${ok ? '✓' : '—'} ${name}`"></span>
+                  </template>
+                </div>
+                <p style="color:var(--text-dim);font-size:12.5px;margin:14px 0 0">
+                  Токены читаются из Runpod Secrets или <code class="mono">.env.secrets</code> на сервере и никогда не передаются в браузер.
+                </p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="row" style="justify-content:space-between;margin-bottom:12px">
+                <div class="card-title" style="margin:0">Лог ComfyUI</div>
+                <div class="row">
+                  <input class="input" style="width:200px;padding:6px 10px" placeholder="Фильтр строк..." x-model="logFilter">
+                  <select class="select" style="width:110px;padding:6px 10px" x-model="logLines" @change="loadComfyLogs()">
+                    <option value="80">80 строк</option>
+                    <option value="150">150 строк</option>
+                    <option value="400">400 строк</option>
+                  </select>
+                  <button class="btn btn-sm" @click="copyText(filteredComfyLogs(), 'Лог скопирован')">Копировать</button>
+                </div>
+              </div>
+              <div class="log-box" x-text="filteredComfyLogs()"></div>
+            </div>
+          </section>
+
+          <!-- 2. CATALOG -->
+          <section x-show="tab === 'catalog'">
+            <div class="page-header">
+              <div>
+                <h2>Каталог шаблонов</h2>
+                <p>Официальные workflow ComfyUI и база API с превью, размерами моделей и загрузкой в один клик.</p>
+              </div>
+              <div class="row">
+                <span class="badge badge-dim tabular" x-text="`Показано ${catalog.items.length} из ${catalog.total}`"></span>
+                <button class="btn" @click="loadTemplates(true)">Обновить каталог</button>
+              </div>
+            </div>
+
+            <div class="card" style="margin-bottom:18px">
+              <div class="row" style="margin-bottom:12px">
+                <input class="input" style="flex:2;min-width:220px" placeholder="Поиск по названию, модели или тегу (Qwen, Flux, LTX, Wan)..."
+                       x-model="catalog.q" @input.debounce.300ms="catalog.page = 1; loadTemplates()">
+                <select class="select" style="flex:1;min-width:160px" x-model="catalog.source" @change="catalog.page = 1; loadTemplates()">
+                  <template x-for="s in catalog.sources" :key="s"><option :value="s" x-text="s"></option></template>
+                </select>
+                <select class="select" style="flex:1;min-width:180px" x-model="catalog.sort" @change="catalog.page = 1; loadTemplates()">
+                  <template x-for="s in catalog.sorts" :key="s"><option :value="s" x-text="s"></option></template>
+                </select>
+              </div>
+              <div class="row" style="justify-content:space-between">
+                <div class="pill-group">
+                  <template x-for="t in catalog.types" :key="t">
+                    <button class="pill" :class="{ active: catalog.type === t }" @click="catalog.type = t; catalog.page = 1; loadTemplates()" x-text="t"></button>
+                  </template>
+                </div>
+                <label class="row" style="font-size:12.5px;color:var(--text-dim);cursor:pointer">
+                  <input type="checkbox" x-model="catalog.hide_cloud" @change="catalog.page = 1; loadTemplates()" style="accent-color:var(--gold)">
+                  Скрыть платные облачные API
+                </label>
+              </div>
+            </div>
+
+            <div class="catalog-grid">
+              <template x-for="item in catalog.items" :key="item.key">
+                <div class="tpl-card" @click="openTemplate(item.key)">
+                  <div class="tpl-thumb">
+                    <template x-if="item.thumb_url">
+                      <img :src="item.thumb_url" :alt="item.title" loading="lazy">
+                    </template>
+                    <template x-if="!item.thumb_url">
+                      <span class="tpl-thumb-placeholder" x-text="item.type_code || 'workflow'"></span>
+                    </template>
+                    <span class="tpl-type-tag" x-text="item.type_label"></span>
+                    <span class="tpl-size-tag tabular" x-show="item.size_str" x-text="item.size_str"></span>
+                  </div>
+                  <div class="tpl-body">
+                    <div class="tpl-title" x-text="item.title"></div>
+                    <div class="row" style="gap:5px">
+                      <span class="badge badge-gold" x-show="item.has_api_json">API</span>
+                      <span class="badge badge-dim" x-text="`${item.model_count_hint} мод.`"></span>
+                      <span class="badge badge-dim" x-show="item.date" x-text="item.date"></span>
+                    </div>
+                    <div class="tpl-meta">
+                      <span x-text="item.source"></span>
+                      <div class="row" style="gap:8px">
+                        <span x-show="item.usage" class="tabular" x-text="`★ ${item.usage.toLocaleString()}`"></span>
+                        <button class="btn btn-sm btn-gold" x-show="item.model_count_hint > 0" @click.stop="quickDownloadTemplate(item)">Скачать</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <div class="row" style="justify-content:center;margin-top:20px" x-show="catalog.total_pages > 1">
+              <button class="btn" :disabled="catalog.page <= 1" @click="catalog.page--; loadTemplates()">Назад</button>
+              <span class="tabular" style="color:var(--text-dim)" x-text="`Страница ${catalog.page} из ${catalog.total_pages}`"></span>
+              <button class="btn" :disabled="catalog.page >= catalog.total_pages" @click="catalog.page++; loadTemplates()">Вперёд</button>
+            </div>
+          </section>
+
+          <!-- 3. BATCH -->
+          <section x-show="tab === 'batch'">
+            <div class="page-header">
+              <div>
+                <h2>Пакетная генерация</h2>
+                <p>Локальная очередь на сервере: можно закрыть вкладку, генерация продолжит работу.</p>
+              </div>
+              <div class="row">
+                <button class="btn btn-gold" @click="fetchLatestComfyWorkflow()">Взять последний из ComfyUI</button>
+                <button class="btn" @click="loadBatchWorkflows()">Обновить список</button>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="row" style="gap:10px;margin-bottom:12px">
+                  <select class="select" style="flex:1" x-model="batch.selectedPath" @change="loadBatchFromPath(batch.selectedPath)">
+                    <option value="">— Выберите готовый API Workflow —</option>
+                    <template x-for="wf in batch.workflows" :key="wf.path">
+                      <option :value="wf.path" x-text="wf.label"></option>
+                    </template>
+                  </select>
+                </div>
+
+                <div class="dropzone" :class="{ dragover: batch.dragOver }"
+                     @dragover.prevent="batch.dragOver = true"
+                     @dragleave.prevent="batch.dragOver = false"
+                     @drop.prevent="batch.dragOver = false; handleBatchWorkflowFile($event.dataTransfer.files[0])"
+                     @click="$refs.batchWfFile.click()">
+                  <span>Перетащите сюда API Workflow (.json) или нажмите для выбора</span>
+                  <input type="file" accept=".json" x-ref="batchWfFile" style="display:none" @change="handleBatchWorkflowFile($event.target.files[0])">
+                </div>
+                <div class="stat-sub" style="margin:8px 0 14px" x-text="batch.wfStatus"></div>
+
+                <div class="field">
+                  <label>Целевой узел промпта (автовыбор активной ветки)</label>
+                  <select class="select" x-model="batch.selectedNode">
+                    <template x-for="n in batch.nodes" :key="n.value">
+                      <option :value="n.value" x-text="n.label"></option>
+                    </template>
+                  </select>
+                </div>
+
+                <div class="grid-2">
+                  <div class="field">
+                    <label>Префикс имени файла</label>
+                    <input class="input" x-model="batch.prefix" placeholder="flux_batch">
+                  </div>
+                  <div class="field">
+                    <label>Повторов на промпт (<span x-text="batch.repeats"></span>)</label>
+                    <input type="range" min="1" max="10" x-model="batch.repeats" style="accent-color:var(--gold);margin-top:8px">
+                  </div>
+                </div>
+
+                <div class="row" style="margin-bottom:14px;font-size:13px;color:var(--text-dim)">
+                  <label class="row" style="gap:6px;cursor:pointer">
+                    <input type="checkbox" x-model="batch.sequential" style="accent-color:var(--gold)">
+                    Ждать каждый кадр
+                  </label>
+                  <label class="row" style="gap:6px;cursor:pointer">
+                    <input type="checkbox" x-model="batch.randomizeSeeds" style="accent-color:var(--gold)">
+                    Случайный seed
+                  </label>
+                  <label class="row" style="gap:6px;cursor:pointer">
+                    <input type="checkbox" x-model="batch.autoZip" style="accent-color:var(--gold)">
+                    Авто-ZIP в конце
+                  </label>
+                </div>
+
+                <div class="field">
+                  <div class="row" style="justify-content:space-between">
+                    <label>Промпты (одна строка = одна генерация)</label>
+                    <button class="btn btn-sm" @click="$refs.promptsTxt.click()">Загрузить .txt</button>
+                    <input type="file" accept=".txt" x-ref="promptsTxt" style="display:none" @change="handleBatchPromptsFile($event.target.files[0])">
+                  </div>
+                  <textarea class="textarea" rows="8" x-model="batch.promptsText" placeholder="cinematic portrait in soft studio lighting..."></textarea>
+                </div>
+
+                <div class="row">
+                  <button class="btn btn-gold" @click="startBatch()" :disabled="batch.state.running">Запустить пакет</button>
+                  <button class="btn btn-danger" @click="stopBatch(false)" :disabled="!batch.state.running">Стоп</button>
+                  <button class="btn btn-danger" @click="stopBatch(true)" :disabled="!batch.state.running">Прервать кадр</button>
+                </div>
+              </div>
+
+              <div class="card" style="display:flex;flex-direction:column;gap:14px">
+                <div>
+                  <div class="row" style="justify-content:space-between;margin-bottom:8px">
+                    <strong x-text="batch.state.summary"></strong>
+                    <span class="tabular" style="color:var(--text-dim)" x-text="batch.state.elapsed"></span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill" :style="`width:${batch.state.total ? (batch.state.completed / batch.state.total * 100) : 0}%`"></div>
+                  </div>
+                </div>
+
+                <template x-if="batch.state.last_image_url">
+                  <div>
+                    <img :src="batch.state.last_image_url" style="width:100%;max-height:300px;object-fit:contain;border-radius:10px;background:#050507">
+                    <div class="stat-sub" style="margin-top:6px" x-text="batch.state.last_prompt"></div>
+                  </div>
+                </template>
+
+                <div class="table-wrap" style="max-height:240px;overflow-y:auto" x-show="batch.state.rows.length">
+                  <table>
+                    <thead><tr><th>#</th><th>Статус</th><th>Промпт</th><th>Детали</th></tr></thead>
+                    <tbody>
+                      <template x-for="row in batch.state.rows" :key="row[0]">
+                        <tr>
+                          <td class="tabular" x-text="row[0]"></td>
+                          <td x-text="row[1]"></td>
+                          <td x-text="row[2]"></td>
+                          <td class="mono" style="font-size:12px;color:var(--text-dim)" x-text="row[3]"></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="log-box" style="max-height:170px" x-text="batch.state.logs || 'Лог пуст'"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 4. OUTPUT -->
+          <section x-show="tab === 'output'">
+            <div class="page-header">
+              <div>
+                <h2>Результаты генерации</h2>
+                <p class="tabular" x-text="`Изображений: ${output.total_images} · Видео: ${output.total_videos} · Показано: ${output.shown} (${output.total_size_str})`"></p>
+              </div>
+              <div class="row">
+                <button class="btn" @click="loadOutput()">Обновить</button>
+                <button class="btn btn-gold" @click="buildOutputZip(false)">Собрать ZIP (по фильтру)</button>
+                <a class="btn btn-gold" x-show="output.archive.ready" :href="output.archive.download_url" download>Скачать ZIP</a>
+              </div>
+            </div>
+
+            <div class="card" style="margin-bottom:16px">
+              <div class="row" style="justify-content:space-between">
+                <div class="row" style="flex:1">
+                  <input class="input" style="max-width:280px" placeholder="Фильтр по имени / префиксу..." x-model="output.q" @input.debounce.300ms="loadOutput()">
+                  <select class="select" style="max-width:150px" x-model="output.limit" @change="loadOutput()">
+                    <option value="20">Последние 20</option>
+                    <option value="50">Последние 50</option>
+                    <option value="100">Последние 100</option>
+                    <option value="0">Все файлы</option>
+                  </select>
+                  <div class="pill-group">
+                    <button class="pill" :class="{ active: output.kind === 'all' }" @click="output.kind='all'; loadOutput()">Все</button>
+                    <button class="pill" :class="{ active: output.kind === 'image' }" @click="output.kind='image'; loadOutput()">Картинки</button>
+                    <button class="pill" :class="{ active: output.kind === 'video' }" @click="output.kind='video'; loadOutput()">Видео</button>
+                  </div>
+                </div>
+                <span class="stat-sub" x-show="output.archive.message" x-text="output.archive.message"></span>
+              </div>
+            </div>
+
+            <div class="output-grid">
+              <template x-for="item in output.items" :key="item.rel_path">
+                <div class="output-card" :class="{ selected: output.selected.includes(item.rel_path) }" @click="openLightbox(item)">
+                  <input type="checkbox" class="output-check" :checked="output.selected.includes(item.rel_path)"
+                         @click.stop="toggleOutputSelect(item.rel_path)">
+                  <div class="output-thumb">
+                    <template x-if="item.kind === 'image'">
+                      <img :src="item.url" :alt="item.name" loading="lazy">
+                    </template>
+                    <template x-if="item.kind === 'video'">
+                      <video :src="item.url" muted preload="metadata"></video>
+                    </template>
+                  </div>
+                  <div class="output-caption">
+                    <span x-text="item.name"></span>
+                    <span class="tabular" x-text="item.size_str"></span>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <div class="floating-bar" x-show="output.selected.length > 0">
+              <span>Выбрано файлов: <strong class="tabular" x-text="output.selected.length"></strong></span>
+              <div class="row">
+                <button class="btn btn-sm" @click="output.selected = []">Снять выбор</button>
+                <button class="btn btn-sm btn-gold" @click="buildOutputZip(true)">ZIP выбранных</button>
+                <button class="btn btn-sm btn-danger" @click="deleteOutputPaths([...output.selected])">Удалить выбранные</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 5. MODELS & CACHE -->
+          <section x-show="tab === 'models'">
+            <div class="page-header">
+              <div>
+                <h2>Модели и кэш</h2>
+                <p class="tabular" x-text="`Моделей: ${models.filtered_count} / ${models.total_count} (${models.total_size_str})`"></p>
+              </div>
+              <div class="row">
+                <button class="btn" @click="models.showManualDownloader = !models.showManualDownloader">
+                  <span x-text="models.showManualDownloader ? 'Скрыть загрузчик по ссылке' : '+ Скачать по URL / TXT'"></span>
+                </button>
+                <button class="btn" @click="loadModels(); loadCache()">Обновить</button>
+              </div>
+            </div>
+
+            <!-- Collapsible Direct Downloader -->
+            <div class="card" style="margin-bottom:18px" x-show="models.showManualDownloader" x-transition>
+              <div class="card-title">Ручная загрузка по прямой ссылке или списку</div>
+              <div class="grid-2">
+                <div>
+                  <div class="field">
+                    <label>URL (Hugging Face / Civitai)</label>
+                    <input class="input" x-model="models.manualUrl" placeholder="https://huggingface.co/...">
+                  </div>
+                  <div class="grid-2">
+                    <div class="field">
+                      <label>Папка</label>
+                      <select class="select" x-model="models.manualFolder">
+                        <option value="Автоопределение (Auto-detect)">Автоопределение</option>
+                        <template x-for="f in models.folders.filter(x => x !== 'Все папки')" :key="f">
+                          <option :value="f" x-text="f"></option>
+                        </template>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label>Имя файла (опционально)</label>
+                      <input class="input" x-model="models.manualFilename" placeholder="model.safetensors">
+                    </div>
+                  </div>
+                  <button class="btn btn-gold" @click="startManualUrlDownload()">Скачать файл</button>
+                </div>
+
+                <div>
+                  <div class="field">
+                    <label>Пакетный список ссылок (URL [--folder], по одной на строку)</label>
+                    <textarea class="textarea mono" rows="4" x-model="models.batchText" placeholder="https://huggingface.co/... --diffusion_models"></textarea>
+                  </div>
+                  <div class="row">
+                    <select class="select" style="width:140px" x-model="models.batchParallel">
+                      <option value="1">1 поток</option>
+                      <option value="2">2 потока</option>
+                      <option value="3">3 потока</option>
+                      <option value="4">4 потока</option>
+                    </select>
+                    <button class="btn btn-gold" @click="startManualBatchDownload()">Скачать список</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Model filters -->
+            <div class="card" style="margin-bottom:14px">
+              <div class="row">
+                <input class="input" style="flex:2;min-width:200px" placeholder="Поиск по имени или URL..." x-model="models.q" @input.debounce.250ms="loadModels()">
+                <select class="select" style="flex:1;min-width:150px" x-model="models.folder" @change="loadModels()">
+                  <template x-for="f in models.folders" :key="f"><option :value="f" x-text="f"></option></template>
+                </select>
+                <select class="select" style="flex:1;min-width:150px" x-model="models.source" @change="loadModels()">
+                  <option value="Все">Все источники</option>
+                  <option value="Только загрузчик">Только загрузчик</option>
+                  <option value="Найденные на диске">Найденные на диске</option>
+                </select>
+                <select class="select" style="flex:1;min-width:160px" x-model="models.sort" @change="loadModels()">
+                  <option value="Самые тяжёлые">Самые тяжёлые</option>
+                  <option value="Новые сверху">Новые сверху</option>
+                  <option value="По имени">По имени</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="table-wrap" style="margin-bottom:20px">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:36px">
+                      <input type="checkbox" :checked="models.items.length > 0 && models.selected.length === models.items.length"
+                             @change="toggleAllModels($event.target.checked)" style="accent-color:var(--gold)">
+                    </th>
+                    <th>Путь в models/</th>
+                    <th>Источник</th>
+                    <th>Размер</th>
+                    <th>Дата</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template x-for="m in models.items" :key="m.path">
+                    <tr>
+                      <td><input type="checkbox" :value="m.path" x-model="models.selected" style="accent-color:var(--gold)"></td>
+                      <td class="mono" style="font-size:12.5px" x-text="m.path"></td>
+                      <td><span class="badge" :class="m.status === 'Загрузчик' ? 'badge-gold' : 'badge-dim'" x-text="m.status"></span></td>
+                      <td class="tabular" x-text="m.size_str"></td>
+                      <td class="tabular" style="color:var(--text-muted)" x-text="m.date"></td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="floating-bar" x-show="models.selected.length > 0">
+              <span>Выбрано: <strong class="tabular" x-text="`${models.selected.length} шт. (${selectedModelsSizeStr()})`"></strong></span>
+              <div class="row">
+                <label class="row" style="font-size:12.5px;color:var(--text-dim);cursor:pointer">
+                  <input type="checkbox" x-model="models.deleteHfCache" style="accent-color:var(--gold)">
+                  Очистить HF cache репозитория
+                </label>
+                <button class="btn btn-sm" @click="models.selected = []">Снять</button>
+                <button class="btn btn-sm btn-danger" @click="deleteSelectedModels()">Удалить выбранные</button>
+              </div>
+            </div>
+
+            <!-- Cache Inspector -->
+            <div class="card">
+              <div class="row" style="justify-content:space-between;margin-bottom:12px">
+                <div class="card-title" style="margin:0">Кэш и временные архивы (<span x-text="models.cacheSummary"></span>)</div>
+                <button class="btn btn-sm btn-danger" @click="clearSelectedCaches()">Очистить отмеченные</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th style="width:36px"></th><th>Кэш</th><th>Путь</th><th>Размер</th></tr></thead>
+                  <tbody>
+                    <template x-for="c in models.cacheItems" :key="c.label">
+                      <tr>
+                        <td><input type="checkbox" :value="c.label" x-model="models.cacheSelected" style="accent-color:var(--gold)"></td>
+                        <td x-text="c.label"></td>
+                        <td class="mono" style="font-size:12px;color:var(--text-dim)" x-text="c.path"></td>
+                        <td class="tabular" x-text="c.size_str"></td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <!-- 6. WORKSPACE -->
+          <section x-show="tab === 'workspace'">
+            <div class="page-header">
+              <div>
+                <h2>Файловый менеджер Workspace</h2>
+                <p class="mono" x-text="workspace.display_path"></p>
+              </div>
+              <div class="row">
+                <button class="btn btn-sm" @click="loadWorkspace('')">/workspace</button>
+                <button class="btn btn-sm" @click="loadWorkspace('ComfyUI/models')">models</button>
+                <button class="btn btn-sm" @click="loadWorkspace('ComfyUI/output')">output</button>
+                <button class="btn btn-sm" @click="loadWorkspace('ComfyUI/input')">input</button>
+                <button class="btn btn-sm" @click="loadWorkspace('ComfyUI/template_apis')">template_apis</button>
+                <button class="btn btn-sm" @click="loadWorkspace('ComfyUI/user/default/workflows')">workflows</button>
+                <button class="btn btn-sm" @click="loadWorkspace('.cache')">.cache</button>
+              </div>
+            </div>
+
+            <div class="grid-2" style="grid-template-columns:1.3fr 1fr">
+              <div class="card">
+                <div class="row" style="margin-bottom:12px">
+                  <button class="btn btn-sm" @click="loadWorkspace(workspace.parent)">Вверх</button>
+                  <input class="input" style="flex:1" placeholder="Фильтр в папке..." x-model="workspace.q" @input.debounce.200ms="loadWorkspace(workspace.path)">
+                  <input class="input" style="width:150px" placeholder="Новая папка" x-model="workspace.newFolder">
+                  <button class="btn btn-sm" @click="createWorkspaceFolder()">Создать</button>
+                  <button class="btn btn-sm" @click="loadWorkspace(workspace.path)">Обновить</button>
+                </div>
+
+                <div class="table-wrap" style="max-height:520px;overflow-y:auto">
+                  <table>
+                    <thead><tr><th>Имя</th><th>Тип</th><th>Размер</th><th>Изменён</th></tr></thead>
+                    <tbody>
+                      <template x-for="e in workspace.entries" :key="e.name">
+                        <tr class="clickable" @click="clickWorkspaceEntry(e)">
+                          <td class="mono" style="font-size:12.5px">
+                            <span x-text="e.is_dir ? '📁 ' : '📄 '"></span>
+                            <span x-text="e.name"></span>
+                          </td>
+                          <td style="color:var(--text-dim)" x-text="e.type"></td>
+                          <td class="tabular" x-text="e.size_str"></td>
+                          <td class="tabular" style="color:var(--text-muted);font-size:12px" x-text="e.modified"></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:14px">
+                <!-- Inspector -->
+                <div class="card">
+                  <div class="card-title">Инспектор и действия</div>
+                  <template x-if="!workspace.selectedEntry">
+                    <div class="row">
+                      <button class="btn" @click="zipWorkspaceFolder('')">Упаковать текущую папку в ZIP</button>
+                      <a class="btn btn-gold" x-show="workspace.archive.ready" :href="workspace.archive.download_url" download>Скачать ZIP</a>
+                    </div>
+                  </template>
+                  <template x-if="workspace.selectedEntry">
+                    <div>
+                      <div class="mono" style="font-size:13px;margin-bottom:10px" x-text="workspaceSelectedRelPath()"></div>
+                      <div class="row" style="margin-bottom:12px">
+                        <a class="btn btn-gold btn-sm" :href="`/api/workspace/file?path=${encodeURIComponent(workspaceSelectedRelPath())}&download=1`" download>Скачать</a>
+                        <button class="btn btn-danger btn-sm" @click="deleteWorkspaceEntry(workspace.selectedEntry.name)">Удалить</button>
+                      </div>
+                      <div class="row" style="margin-bottom:12px">
+                        <input class="input" style="flex:1" x-model="workspace.renameInput">
+                        <button class="btn btn-sm" @click="renameWorkspaceEntry()">Переименовать</button>
+                      </div>
+                      <template x-if="workspace.selectedEntry.editable">
+                        <div>
+                          <div class="stat-sub" style="margin-bottom:6px" x-text="workspace.editorStatus"></div>
+                          <textarea class="textarea mono" rows="10" x-model="workspace.editorContent" @input="workspace.editorDirty = true"></textarea>
+                          <button class="btn btn-gold btn-sm" style="margin-top:8px" @click="saveWorkspaceText()">Сохранить файл</button>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Chunked Upload -->
+                <div class="card">
+                  <div class="card-title">Загрузка в текущую папку (частями по 4 MB)</div>
+                  <div class="dropzone" @click="$refs.wsChunkInput.click()">
+                    <span>Нажмите и выберите файлы для загрузки в <code class="mono" x-text="workspace.display_path"></code></span>
+                    <input type="file" multiple x-ref="wsChunkInput" style="display:none" @change="uploadChunkedFiles($event.target.files); $event.target.value=''">
+                  </div>
+                  <div class="progress-track" style="margin-top:10px" x-show="workspace.chunkBusy || workspace.chunkPercent > 0">
+                    <div class="progress-fill" :style="`width:${workspace.chunkPercent}%`"></div>
+                  </div>
+                  <div class="stat-sub" style="margin-top:6px" x-text="workspace.chunkStatus"></div>
+                </div>
+
+                <!-- Terminal -->
+                <div class="card">
+                  <div class="row" style="justify-content:space-between">
+                    <div class="card-title" style="margin:0">Terminal</div>
+                    <button class="btn btn-sm" @click="workspace.showTerminal = !workspace.showTerminal" x-text="workspace.showTerminal ? 'Скрыть' : 'Открыть'"></button>
+                  </div>
+                  <div x-show="workspace.showTerminal" style="margin-top:12px">
+                    <div class="row" style="margin-bottom:10px">
+                      <input class="input mono" style="flex:1" placeholder="ls -lah" x-model="workspace.termCmd" @keydown.enter="runTerminalCommand()">
+                      <button class="btn btn-gold btn-sm" @click="runTerminalCommand()">Выполнить</button>
+                    </div>
+                    <div class="log-box" style="max-height:220px" x-text="workspace.termOut || 'Готов к выполнению команд'"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 7. EXTENSIONS -->
+          <section x-show="tab === 'extensions'">
+            <div class="page-header">
+              <div>
+                <h2>Расширения (Custom Nodes)</h2>
+                <p>Установка кастомных нод по ссылке Git и предустановленных апскейлеров.</p>
+              </div>
+              <button class="btn" @click="loadNodeLogs()">Обновить лог</button>
+            </div>
+
+            <div class="card" style="margin-bottom:18px">
+              <div class="row" style="margin-bottom:12px">
+                <input class="input" style="flex:1" placeholder="https://github.com/author/ComfyUI-Node.git" x-model="nodes.repoUrl">
+                <button class="btn btn-gold" @click="installCustomNode()">Установить ноду</button>
+              </div>
+              <div class="row">
+                <button class="btn" @click="installPresetNode('sparkvsr')">SparkVSR + VideoHelperSuite</button>
+                <button class="btn" @click="installPresetNode('seedvr2')">SeedVR2 Video Upscaler</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">Лог установки нод</div>
+              <div class="log-box" x-text="nodes.logs || 'Лог пуст'"></div>
+            </div>
+          </section>
+
+        </main>
+      </div>
+    </div>
+  </template>
+
+  <!-- Slide-over Template Drawer -->
+  <div class="drawer-backdrop" x-show="selectedTemplate" x-transition.opacity x-cloak @click.self="selectedTemplate = null">
+    <div class="drawer-panel" x-show="selectedTemplate" @click.stop>
+      <div class="drawer-header">
+        <div style="min-width:0">
+          <div class="brand-mark" style="margin-bottom:2px" x-text="selectedTemplate?.type_label"></div>
+          <h3 style="margin:0;font-size:17px" x-text="selectedTemplate?.title"></h3>
+        </div>
+        <button class="btn btn-sm" @click="selectedTemplate = null">✕</button>
+      </div>
+      <div class="drawer-body" x-show="selectedTemplate">
+        <template x-if="selectedTemplate?.thumb_url">
+          <img :src="selectedTemplate.thumb_url" style="width:100%;max-height:220px;object-fit:cover;border-radius:10px;margin-bottom:14px">
+        </template>
+        <div class="row" style="margin-bottom:12px">
+          <span class="badge badge-dim" x-text="selectedTemplate?.source"></span>
+          <span class="badge badge-dim" x-show="selectedTemplate?.date" x-text="selectedTemplate?.date"></span>
+          <span class="badge badge-gold" x-show="selectedTemplate?.size_str" x-text="selectedTemplate?.size_str"></span>
+        </div>
+        <p style="color:var(--text-dim);font-size:13px" x-show="selectedTemplate?.description" x-text="selectedTemplate?.description"></p>
+
+        <div class="card" style="margin:14px 0;padding:14px">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px">
+            <strong style="font-size:13px" x-text="`Модели (${selectedTemplate?.present_count || 0}/${selectedTemplate?.total_count || 0} на диске)`"></strong>
+            <select class="select" style="width:120px;padding:4px 8px;font-size:12px" x-model="templateParallel">
+              <option value="1">1 поток</option>
+              <option value="2">2 потока</option>
+              <option value="3">3 потока</option>
+              <option value="4">4 потока</option>
+            </select>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:8px" x-show="selectedTemplate?.models?.length">
+            <template x-for="m in selectedTemplate?.models || []" :key="m.id">
+              <label class="row" style="justify-content:space-between;padding:8px 10px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);cursor:pointer">
+                <div class="row" style="gap:8px;min-width:0;flex:1">
+                  <input type="checkbox" :value="m.id" x-model="templateModelChecks" :disabled="m.present" style="accent-color:var(--gold)">
+                  <div style="min-width:0">
+                    <div class="mono" style="font-size:12px;word-break:break-all" x-text="m.name"></div>
+                    <div style="font-size:11px;color:var(--text-muted)" x-text="`models/${m.directory}`"></div>
+                  </div>
+                </div>
+                <span class="badge" :class="m.present ? 'badge-green' : 'badge-gold'" x-text="m.present ? 'Готово' : 'Скачать'"></span>
+              </label>
+            </template>
+          </div>
+          <div style="color:var(--text-muted);font-size:12.5px" x-show="!selectedTemplate?.models?.length">
+            У этого шаблона нет встроенных ссылок на локальные модели.
+          </div>
+        </div>
+
+        <div class="row">
+          <button class="btn btn-gold" @click="downloadTemplateModels(false)" :disabled="templateBusy || !templateModelChecks.length">
+            Скачать отмеченные (<span x-text="templateModelChecks.length"></span>)
+          </button>
+          <button class="btn" @click="saveTemplateWorkflow(false)">Сохранить в ComfyUI</button>
+          <button class="btn" x-show="selectedTemplate?.has_api_json" @click="saveTemplateWorkflow(true)">В пакетный генератор</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Output Lightbox Modal -->
+  <div class="modal-backdrop" x-show="output.lightbox" x-transition.opacity x-cloak @click.self="output.lightbox = null">
+    <div class="modal-card" x-show="output.lightbox" @click.stop>
+      <div class="modal-media">
+        <template x-if="output.lightbox?.kind === 'image'">
+          <img :src="output.lightbox.url" :alt="output.lightbox.name">
+        </template>
+        <template x-if="output.lightbox?.kind === 'video'">
+          <video :src="output.lightbox.url" controls autoplay loop></video>
+        </template>
+      </div>
+      <div class="modal-info">
+        <div class="row" style="justify-content:space-between">
+          <strong class="mono" style="font-size:13px;word-break:break-all" x-text="output.lightbox?.rel_path"></strong>
+          <button class="btn btn-sm" @click="output.lightbox = null">✕</button>
+        </div>
+        <div class="row">
+          <span class="badge badge-dim tabular" x-text="output.lightbox?.size_str"></span>
+          <span class="badge badge-gold tabular" x-show="output.lightboxMeta?.width"
+                x-text="`${output.lightboxMeta?.width}×${output.lightboxMeta?.height}`"></span>
+        </div>
+        <template x-if="output.lightboxMeta?.prompts?.length">
+          <div>
+            <div class="row" style="justify-content:space-between;margin-bottom:6px">
+              <label style="font-size:12px;color:var(--text-dim)">Промпт из PNG</label>
+              <button class="btn btn-sm" @click="copyText(output.lightboxMeta.prompts[0], 'Промпт скопирован')">Копировать</button>
+            </div>
+            <div class="log-box" style="max-height:220px" x-text="output.lightboxMeta.prompts[0]"></div>
+          </div>
+        </template>
+        <div class="row" style="margin-top:auto">
+          <button class="btn btn-sm" @click="stepLightbox(-1)">←</button>
+          <button class="btn btn-sm" @click="stepLightbox(1)">→</button>
+          <a class="btn btn-gold btn-sm" :href="output.lightbox ? `/api/output/file?path=${encodeURIComponent(output.lightbox.rel_path)}&download=1` : '#'" download>Скачать</a>
+          <button class="btn btn-danger btn-sm" @click="deleteOutputPaths([output.lightbox.rel_path])">Удалить</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Live Downloads Floating Drawer -->
+  <div class="dl-floating" x-show="authenticated && (dlDrawerOpen || downloads.active)" x-cloak>
+    <div class="dl-floating-header" @click="dlDrawerOpen = !dlDrawerOpen">
+      <div class="row" style="gap:8px">
+        <span class="dot" :class="downloads.active ? 'gold' : 'green'"></span>
+        <strong style="font-size:13px" x-text="downloads.active ? `Загрузка моделей (${downloads.completed}/${downloads.total})` : 'Загрузки моделей'"></strong>
+      </div>
+      <div class="row" style="gap:6px">
+        <span class="tabular" style="font-size:11.5px;color:var(--text-dim)" x-show="downloads.elapsed" x-text="downloads.elapsed"></span>
+        <button class="btn btn-sm btn-danger" x-show="downloads.active" @click.stop="cancelDownloads()">Отмена</button>
+        <span style="font-size:12px;color:var(--text-dim)" x-text="dlDrawerOpen ? '▾' : '▴'"></span>
+      </div>
+    </div>
+
+    <div class="dl-floating-body" x-show="dlDrawerOpen">
+      <template x-for="item in downloads.items" :key="item.id">
+        <div class="dl-item">
+          <div class="row" style="justify-content:space-between;margin-bottom:5px">
+            <span class="mono" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px" x-text="item.name"></span>
+            <span class="badge" :class="item.status === 'done' ? 'badge-green' : (item.status === 'error' ? 'badge-red' : 'badge-gold')"
+                  x-text="item.status === 'downloading' ? `${Math.round(item.percent)}%` : item.status"></span>
+          </div>
+          <div class="progress-track" style="margin-bottom:5px">
+            <div class="progress-fill" :class="{ indeterminate: item.status === 'downloading' && !(item.percent > 0) }" :style="`width:${item.percent || 0}%`"></div>
+          </div>
+          <div class="row tabular" style="justify-content:space-between;font-size:11px;color:var(--text-muted)">
+            <span x-text="item.folder ? `models/${item.folder}` : ''"></span>
+            <span x-text="[item.transferred, item.speed, item.eta ? `ETA ${item.eta}` : ''].filter(Boolean).join(' · ')"></span>
+          </div>
+        </div>
+      </template>
+
+      <div style="color:var(--text-muted);font-size:12px" x-show="!downloads.items.length">Активных загрузок нет.</div>
+      <button class="btn btn-sm" @click="dlShowLogs = !dlShowLogs" x-text="dlShowLogs ? 'Скрыть лог' : 'Показать сырой лог'"></button>
+      <div class="log-box" style="max-height:160px" x-show="dlShowLogs" x-text="downloads.logs || 'Лог пуст'"></div>
+    </div>
+  </div>
+
+</body>
+</html>

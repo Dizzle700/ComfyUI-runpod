@@ -1,8 +1,10 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import comfy_template_browser as browser
@@ -135,6 +137,28 @@ class TemplateBrowserTests(unittest.TestCase):
                         ast.Tuple,
                         "build_downloader_env() returns a 3-tuple (env, hf_token, civitai_token) and must be unpacked",
                     )
+
+    def test_thumbnail_lookup_and_size_popularity_sorting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            media_dir = Path(folder) / "media"
+            media_dir.mkdir()
+            thumb_file = media_dir / "image_flux-1.webp"
+            thumb_file.write_bytes(b"RIFFwebp")
+
+            browser._MEDIA_INDEX_CACHE = None
+            browser._THUMBNAIL_CACHE.clear()
+            with patch.dict(os.environ, {"COMFY_OFFICIAL_MEDIA_DIRS": str(media_dir)}):
+                self.assertEqual(browser.resolve_thumbnail_by_id("image_flux"), str(thumb_file))
+                self.assertIsNone(browser.resolve_thumbnail_by_id("../secret"))
+
+        entries = [
+            {"key": "1", "short_id": "a", "title": "A", "category": "", "type_label": "🖼️ Изображение", "date": "2026-01-01", "source": "Официальные ComfyUI", "is_cloud_api": False, "model_count_hint": 1, "size_bytes": 500, "usage": 10},
+            {"key": "2", "short_id": "b", "title": "B", "category": "", "type_label": "🖼️ Изображение", "date": "2026-02-01", "source": "Официальные ComfyUI", "is_cloud_api": False, "model_count_hint": 2, "size_bytes": 2000, "usage": 999},
+        ]
+        by_pop = browser.filter_and_sort_templates(entries, sort_by="🔥 Популярные")
+        self.assertEqual([e["short_id"] for e in by_pop], ["b", "a"])
+        by_size = browser.filter_and_sort_templates(entries, sort_by="💾 По размеру")
+        self.assertEqual([e["short_id"] for e in by_size], ["b", "a"])
 
 
 if __name__ == "__main__":

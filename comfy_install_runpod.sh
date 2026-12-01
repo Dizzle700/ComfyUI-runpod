@@ -104,7 +104,6 @@ for package in ("torch", "torchvision", "torchaudio"):
     except PackageNotFoundError:
         pass
 print("transformers>=4.46.2,<5.0.0")
-print("gradio>=5.5.0,<6.0.0")
 print("huggingface-hub>=0.34.0,<1.0.0")
 PY
 }

@@ -6,6 +6,7 @@ cache inspection/cleanup, filtered output ZIPs, and safe text file editing."""
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import time
@@ -308,3 +309,46 @@ def create_filtered_zip(entries, zip_path, stored_extensions, progress_cb=None):
                 )
                 last_report = now
     return total_files, os.path.getsize(zip_path) if os.path.isfile(zip_path) else 0
+
+
+_ARIA2_RE = re.compile(
+    r"\[#\S+\s+(?P<transferred>\S+?)\((?P<pct>\d+(?:\.\d+)?)%\)"
+    r"(?:[^\]]*?\bDL:(?P<speed>[^\s\]]+))?"
+    r"(?:[^\]]*?\bETA:(?P<eta>[^\s\]]+))?"
+)
+_CURL_RE = re.compile(
+    r"^\s*(?P<pct>\d{1,3})\s+\S+\s+\d+\s+\S+\s+\d+\s+\S+\s+(?P<speed>\S+)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s*$"
+)
+_HFXET_DONE_RE = re.compile(r"hf-xet:\s*получен файл размером\s+(\d+)\s+байт")
+
+
+def parse_download_progress_line(line):
+    """Extract live progress metrics (percent, speed, eta, transferred) from downloader logs."""
+    if not line:
+        return {}
+    text = str(line)
+    m = _ARIA2_RE.search(text)
+    if m:
+        info = {
+            "percent": min(100.0, max(0.0, float(m.group("pct")))),
+            "transferred": m.group("transferred"),
+        }
+        if m.group("speed"):
+            spd = m.group("speed")
+            info["speed"] = spd if spd.endswith("/s") else f"{spd}/s"
+        if m.group("eta"):
+            info["eta"] = m.group("eta")
+        return info
+
+    m_curl = _CURL_RE.match(text)
+    if m_curl:
+        pct = min(100.0, max(0.0, float(m_curl.group("pct"))))
+        spd = m_curl.group("speed")
+        return {
+            "percent": pct,
+            "speed": spd if spd in ("0", "--:--:--") or spd.endswith("/s") else f"{spd}/s",
+        }
+
+    if _HFXET_DONE_RE.search(text):
+        return {"percent": 100.0}
+    return {}

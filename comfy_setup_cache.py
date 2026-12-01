@@ -17,7 +17,7 @@ import tempfile
 
 SCHEMA_VERSION = 1
 REQUIRED_IMPORTS = (
-    "torch", "gradio", "fastapi", "uvicorn", "psutil", "tiktoken",
+    "torch", "fastapi", "uvicorn", "psutil", "tiktoken",
     "sentencepiece", "google.protobuf", "transformers", "huggingface_hub",
     "hf_xet", "chardet", "safetensors", "numpy", "PIL", "aiohttp", "yaml",
 )
